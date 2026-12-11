@@ -197,33 +197,7 @@ fn native_transit_send(
         unsafe { std::slice::from_raw_parts((ptr.as_ptr() as *const u8).add(offset), len).to_vec() }
     };
 
-    let transfer_stores: Vec<Vec<u8>> =
-        if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(2)) {
-            let count = arr.length();
-            let mut stores = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                let idx = v8::Integer::new(scope, i as i32);
-                if let Some(elem) = arr.get(scope, idx.into())
-                    && let Ok(su8a) = v8::Local::<v8::Uint8Array>::try_from(elem)
-                {
-                    let Some(sab) = su8a.buffer(scope) else {
-                        continue;
-                    };
-                    let Some(sptr) = sab.data() else { continue };
-                    let soff = su8a.byte_offset();
-                    let slen = su8a.byte_length();
-                    // SAFETY: same.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts((sptr.as_ptr() as *const u8).add(soff), slen)
-                            .to_vec()
-                    };
-                    stores.push(raw);
-                }
-            }
-            stores
-        } else {
-            Vec::new()
-        };
+    let transfer_stores = super::bytes::copy_transfer_stores(scope, args.get(2));
 
     let Ok(sab_stores) = super::serializer::extract_sab_stores(scope, args.get(3)) else {
         return;
@@ -305,10 +279,19 @@ pub fn build_message_array<'s>(
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into()),
         );
-        for store in &msg.transfer_stores {
+        for store in msg.transfer_stores {
+            let u8a = match store {
+                super::serializer::TransferStore::BackingStore(bs) => {
+                    let len = bs.0.byte_length();
+                    let ab = v8::ArrayBuffer::with_backing_store(scope, &bs.0);
+                    v8::Uint8Array::new(scope, ab, 0, len)
+                }
+                super::serializer::TransferStore::Bytes(bytes) => {
+                    super::bytes::vec_to_u8a(scope, &bytes)
+                }
+            };
             bytes_elems.push(
-                super::bytes::vec_to_u8a(scope, store)
-                    .map(Into::into)
+                u8a.map(Into::into)
                     .unwrap_or_else(|| v8::undefined(scope).into()),
             );
         }

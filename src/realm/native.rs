@@ -19,7 +19,9 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "stepSandboxContext",
         "forceSandboxContext",
         "sandboxPortSend",
+        "sandboxPortSendDirect",
         "sandboxPortRecv",
+        "sandboxPortRecvDecoded",
         "getSandboxPortWakeReadFd",
         "getSandboxCompletionFd",
         // Process realm
@@ -61,7 +63,19 @@ fn eval_steps<'a>(
     crate::set_fn!(scope, module, "stepSandboxContext", step_sandbox_context);
     crate::set_fn!(scope, module, "forceSandboxContext", force_sandbox_context);
     crate::set_fn!(scope, module, "sandboxPortSend", sandbox_port_send);
+    crate::set_fn!(
+        scope,
+        module,
+        "sandboxPortSendDirect",
+        sandbox_port_send_direct
+    );
     crate::set_fn!(scope, module, "sandboxPortRecv", sandbox_port_recv);
+    crate::set_fn!(
+        scope,
+        module,
+        "sandboxPortRecvDecoded",
+        sandbox_port_recv_decoded
+    );
     crate::set_fn!(
         scope,
         module,
@@ -386,28 +400,76 @@ fn sandbox_port_send(
     }
 }
 
+fn sandbox_port_send_direct(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let handle = args.get(0).integer_value(scope).unwrap_or(-1) as usize;
+    let Some(message) = super::serializer::serialize_to_thread_message(
+        scope,
+        args.get(1),
+        args.get(2),
+        args.get(3),
+        args.get(4),
+        true,
+    ) else {
+        return;
+    };
+    let transport = {
+        let state_rc = get_state(scope);
+        let state = state_rc.borrow();
+        state
+            .sandbox_contexts
+            .get(handle)
+            .and_then(|slot| slot.as_ref())
+            .map(|realm| message::SendTransport {
+                tx: realm.tx.clone(),
+                wake_write: Some(realm.child_wake_write),
+            })
+    };
+    if let Some(transport) = transport {
+        message::send_message(&transport, message);
+    }
+}
+
+fn drain_sandbox_messages(
+    scope: &mut v8::PinScope,
+    handle: usize,
+) -> Vec<super::thread::ThreadMessage> {
+    let state_rc = get_state(scope);
+    let state = state_rc.borrow();
+    let transport = state
+        .sandbox_contexts
+        .get(handle)
+        .and_then(|slot| slot.as_ref())
+        .map(|realm| message::RecvTransport {
+            rx: &realm.rx,
+            wake_read: Some(realm.parent_wake_read),
+        });
+    transport
+        .map(|transport| message::recv_messages(&transport))
+        .unwrap_or_default()
+}
+
 fn sandbox_port_recv(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let handle = args.get(0).integer_value(scope).unwrap_or(-1) as usize;
-    let messages = {
-        let state_rc = get_state(scope);
-        let state = state_rc.borrow();
-        let transport = state
-            .sandbox_contexts
-            .get(handle)
-            .and_then(|slot| slot.as_ref())
-            .map(|realm| message::RecvTransport {
-                rx: &realm.rx,
-                wake_read: Some(realm.parent_wake_read),
-            });
-        transport
-            .map(|transport| message::recv_messages(&transport))
-            .unwrap_or_default()
-    };
+    let messages = drain_sandbox_messages(scope, handle);
     rv.set(transit::build_message_array(scope, messages).into());
+}
+
+fn sandbox_port_recv_decoded(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let handle = args.get(0).integer_value(scope).unwrap_or(-1) as usize;
+    let messages = drain_sandbox_messages(scope, handle);
+    rv.set(super::serializer::deserialize_message_array(scope, messages).into());
 }
 
 fn get_sandbox_port_wake_read_fd(

@@ -254,6 +254,17 @@ pub(super) fn pathconf_result_folds_case(res: libc::c_long, errno: Option<i32>) 
     Some(true)
 }
 
+/// Per-volume cache of `pathconf(_PC_CASE_SENSITIVE)` results keyed by `st_dev`.
+/// Case sensitivity is an immutable property of each mounted volume on macOS.
+#[cfg(target_os = "macos")]
+fn dev_case_fold_cache() -> &'static std::sync::RwLock<std::collections::HashMap<libc::dev_t, bool>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<libc::dev_t, bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
 /// Whether the volume holding `path` (or its nearest existing ancestor)
 /// compares names case-insensitively.
 #[cfg(target_os = "macos")]
@@ -264,21 +275,42 @@ fn path_folds_case(path: &Path) -> bool {
         let Ok(c_path) = std::ffi::CString::new(probe.as_os_str().as_bytes()) else {
             return true;
         };
-        // Per POSIX/macOS pathconf(2), an indeterminate -1 does not modify
-        // errno, so clear thread-local errno before each call to avoid
-        // re-reading a stale ENOENT from an earlier iteration or canonicalize.
-        unsafe {
-            *libc::__error() = 0;
-        }
-        let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
-        let errno = if res < 0 {
-            let err = unsafe { *libc::__error() };
-            (err != 0).then_some(err)
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // Use `stat(2)` (following symlinks like `pathconf(2)`) to identify
+        // the target volume's `st_dev` and hit the per-device cache.
+        if unsafe { libc::stat(c_path.as_ptr(), &mut st) } == 0 {
+            let dev = st.st_dev;
+            if let Ok(cache) = dev_case_fold_cache().read()
+                && let Some(&folds) = cache.get(&dev)
+            {
+                return folds;
+            }
+            // Per POSIX/macOS pathconf(2), an indeterminate -1 does not modify
+            // errno, so clear thread-local errno before each call to avoid
+            // re-reading a stale ENOENT from an earlier iteration or canonicalize.
+            unsafe {
+                *libc::__error() = 0;
+            }
+            let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+            let errno = if res < 0 {
+                let err = unsafe { *libc::__error() };
+                (err != 0).then_some(err)
+            } else {
+                None
+            };
+            if let Some(folds) = pathconf_result_folds_case(res, errno) {
+                if res >= 0
+                    && let Ok(mut cache) = dev_case_fold_cache().write()
+                {
+                    cache.insert(dev, folds);
+                }
+                return folds;
+            }
         } else {
-            None
-        };
-        if let Some(folds) = pathconf_result_folds_case(res, errno) {
-            return folds;
+            let err = unsafe { *libc::__error() };
+            if !matches!(err, libc::ENOENT | libc::ENOTDIR) {
+                return true;
+            }
         }
         match probe.parent() {
             Some(parent) if parent != probe => probe = parent,

@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -120,6 +120,10 @@ pub(super) struct PoolSharedInner {
     /// name its target instead of waking the whole pool.
     pub(super) wakes: Vec<Arc<Condvar>>,
     pub(super) shutdown: bool,
+    /// Number of owners currently in `ready` or `urgent` with a pending signal
+    /// that are neither resident nor offloaded. Mirrored to `PoolShared::claimable`
+    /// (plus `usize::from(shutdown)`) so `should_yield` short-circuits lock-free.
+    claimable_count: usize,
     next_worker: usize,
 }
 
@@ -197,6 +201,9 @@ impl PoolSharedInner {
 
 pub(super) struct PoolShared {
     pub(super) inner: Mutex<PoolSharedInner>,
+    /// Lock-free mirror of `inner.claimable_count + usize::from(inner.shutdown)`
+    /// so `should_yield` short-circuits with a single `Relaxed` atomic load when `0`.
+    claimable: AtomicUsize,
     pub(super) wake: WakePipe,
     /// Signalled, under `inner`, whenever an offloaded realm returns.
     pub(super) offload_returned: Condvar,
@@ -216,13 +223,45 @@ impl PoolShared {
             waiting: VecDeque::new(),
             wakes: Vec::new(),
             shutdown: false,
+            claimable_count: 0,
             next_worker: 0,
         };
         Self {
             inner: Mutex::new(inner),
+            claimable: AtomicUsize::new(0),
             wake: WakePipe::new().expect("wake pipe"),
             offload_returned: Condvar::new(),
         }
+    }
+
+    #[inline]
+    fn publish_claimable(&self, inner: &PoolSharedInner) {
+        self.claimable.store(
+            inner.claimable_count + usize::from(inner.shutdown),
+            Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_claimable(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let count = inner
+            .urgent
+            .iter()
+            .chain(inner.ready.iter())
+            .filter(|owner| {
+                inner.pending_signals.contains_key(owner)
+                    && !inner.residents.contains_key(owner)
+                    && !inner.offloaded.contains(owner)
+            })
+            .count();
+        inner.claimable_count = count;
+        self.publish_claimable(&inner);
+    }
+
+    #[cfg(test)]
+    pub(super) fn claimable_hint(&self) -> usize {
+        self.claimable.load(Ordering::Relaxed)
     }
 
     /// Allocate a worker slot and its wake-up.
@@ -254,11 +293,11 @@ impl PoolShared {
             "workload {owner} is already in the reactor"
         );
         inner.parked.insert(owner, item);
-        Self::signal_inner(&mut inner, owner);
+        self.signal_inner(&mut inner, owner);
         owner
     }
 
-    fn signal_inner(inner: &mut PoolSharedInner, owner: u32) -> bool {
+    fn signal_inner(&self, inner: &mut PoolSharedInner, owner: u32) -> bool {
         if inner.shutdown
             || (!inner.parked.contains_key(&owner)
                 && !inner.residents.contains_key(&owner)
@@ -268,17 +307,24 @@ impl PoolShared {
             return false;
         }
         realm_scheduling(owner, SchedulingDiagnostic::signal);
+        let is_claimable =
+            !inner.residents.contains_key(&owner) && !inner.offloaded.contains(&owner);
         let signals = inner.pending_signals.entry(owner).or_default();
-        if *signals == 0 {
-            inner.ready.push_back(owner);
-        }
+        let was_zero = *signals == 0;
         *signals = signals.saturating_add(1);
+        if was_zero {
+            inner.ready.push_back(owner);
+            if is_claimable {
+                inner.claimable_count += 1;
+                self.publish_claimable(inner);
+            }
+        }
         inner.wake_for(owner);
         true
     }
 
     pub(super) fn signal(&self, owner: u32) -> bool {
-        Self::signal_inner(&mut self.inner.lock().unwrap(), owner)
+        self.signal_inner(&mut self.inner.lock().unwrap(), owner)
     }
 
     /// Signal an owner whose native thread is blocked until the Realm runs.
@@ -288,7 +334,7 @@ impl PoolShared {
     /// owners are admitted among themselves in signal order.
     pub(super) fn signal_urgent(&self, owner: u32) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if !Self::signal_inner(&mut inner, owner) {
+        if !self.signal_inner(&mut inner, owner) {
             return false;
         }
         if inner.urgent.contains(&owner) {
@@ -308,10 +354,16 @@ impl PoolShared {
         if !inner.parked.contains_key(&owner) && !inner.residents.contains_key(&owner) {
             return;
         }
+        let is_claimable =
+            !inner.residents.contains_key(&owner) && !inner.offloaded.contains(&owner);
         if let std::collections::hash_map::Entry::Vacant(entry) = inner.pending_signals.entry(owner)
         {
             entry.insert(1);
             inner.ready.push_back(owner);
+            if is_claimable {
+                inner.claimable_count += 1;
+                self.publish_claimable(&inner);
+            }
         }
         inner.wake_for(owner);
     }
@@ -320,6 +372,9 @@ impl PoolShared {
     /// An entered Realm on a different worker is not claimable here; that worker
     /// receives its own targeted wake. Our own pending wake cannot hide others.
     pub(super) fn should_yield(&self, current: u32) -> bool {
+        if self.claimable.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let inner = self.inner.lock().unwrap();
         inner.shutdown
             || inner.urgent.iter().chain(inner.ready.iter()).any(|owner| {
@@ -391,7 +446,14 @@ impl PoolShared {
 
             if let Some(owner) = candidate {
                 realm_scheduling(owner, SchedulingDiagnostic::dispatch);
+                let was_claimable = Some(owner) != current
+                    && !inner.residents.contains_key(&owner)
+                    && !inner.offloaded.contains(&owner);
                 inner.pending_signals.remove(&owner);
+                if was_claimable {
+                    inner.claimable_count = inner.claimable_count.saturating_sub(1);
+                    self.publish_claimable(&inner);
+                }
                 if Some(owner) == current {
                     return Claim::Current;
                 }
@@ -425,6 +487,10 @@ impl PoolShared {
         let mut inner = self.inner.lock().unwrap();
         inner.residents.remove(&owner);
         inner.parked.insert(owner, item);
+        if inner.pending_signals.contains_key(&owner) && !inner.offloaded.contains(&owner) {
+            inner.claimable_count += 1;
+            self.publish_claimable(&inner);
+        }
         // The realm is claimable by anyone now; one worker is enough to take it.
         inner.wake_any();
     }
@@ -464,6 +530,10 @@ impl PoolShared {
                 entry.insert(1);
                 inner.ready.push_back(owner);
             }
+            if !inner.residents.contains_key(&owner) {
+                inner.claimable_count += 1;
+                self.publish_claimable(&inner);
+            }
             inner.wake_any();
         }
         self.offload_returned.notify_all();
@@ -471,8 +541,12 @@ impl PoolShared {
 
     pub(super) fn finish(&self, owner: u32) {
         let mut inner = self.inner.lock().unwrap();
-        inner.residents.remove(&owner);
-        inner.pending_signals.remove(&owner);
+        let was_resident = inner.residents.remove(&owner).is_some();
+        let had_signal = inner.pending_signals.remove(&owner).is_some();
+        if had_signal && !was_resident && !inner.offloaded.contains(&owner) {
+            inner.claimable_count = inner.claimable_count.saturating_sub(1);
+            self.publish_claimable(&inner);
+        }
     }
 
     fn notify(&self, event: PoolEvent) {
@@ -694,23 +768,41 @@ pub(super) fn run_worker(
 /// Publish native work to its originating scheduled isolate without routing
 /// through the process I/O controller. The queue is populated before this call.
 pub(crate) fn signal_owner(owner: u32) -> bool {
-    let pool = owner_pools()
-        .lock()
-        .unwrap()
-        .get(&owner)
-        .and_then(Weak::upgrade);
-    pool.is_some_and(|pool| pool.signal(owner))
+    let pool = process_pool().lock().unwrap().clone();
+    if let Some(pool) = pool {
+        return pool.signal(owner);
+    }
+    #[cfg(test)]
+    {
+        let pool = owner_pools()
+            .lock()
+            .unwrap()
+            .get(&owner)
+            .and_then(Weak::upgrade);
+        pool.is_some_and(|pool| pool.signal(owner))
+    }
+    #[cfg(not(test))]
+    false
 }
 
 /// Like [`signal_owner`], for a native thread that blocks until the owner runs
 /// the work it just queued. The owner is admitted ahead of ordinary readiness.
 pub(crate) fn signal_owner_urgent(owner: u32) -> bool {
-    let pool = owner_pools()
-        .lock()
-        .unwrap()
-        .get(&owner)
-        .and_then(Weak::upgrade);
-    pool.is_some_and(|pool| pool.signal_urgent(owner))
+    let pool = process_pool().lock().unwrap().clone();
+    if let Some(pool) = pool {
+        return pool.signal_urgent(owner);
+    }
+    #[cfg(test)]
+    {
+        let pool = owner_pools()
+            .lock()
+            .unwrap()
+            .get(&owner)
+            .and_then(Weak::upgrade);
+        pool.is_some_and(|pool| pool.signal_urgent(owner))
+    }
+    #[cfg(not(test))]
+    false
 }
 
 pub(super) fn take_stopped_pool(
@@ -729,6 +821,7 @@ pub(super) fn take_stopped_pool(
         // Retire dispatch before unregistering; their Arc keeps the wake pipe
         // alive until they observe shutdown and release their borrow.
         inner.shutdown = true;
+        pool.publish_claimable(&inner);
         inner.wake_all();
         // An offloaded realm returns to `parked`, where the caller disposes
         // it. Its calls are finite native work, so waiting here is bounded.

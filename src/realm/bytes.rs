@@ -30,22 +30,26 @@ pub fn u8a_slice_to_vec(
     })
 }
 
-/// Copy an Array of `Uint8Array` elements into owned vectors.
+/// Copy an Array of `Uint8Array` elements into owned `TransferStore::Bytes`
+/// entries.
 ///
 /// Non-`Uint8Array` elements are skipped, matching the previous per-caller
 /// behavior. Returns an empty vector when the argument is not an Array.
-pub fn copy_transfer_stores(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<Vec<u8>> {
+pub fn copy_transfer_stores(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Vec<super::serializer::TransferStore> {
     let Ok(arr) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };
     let count = arr.length();
     let mut stores = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let idx = v8::Integer::new(scope, i as i32);
-        if let Some(elem) = arr.get(scope, idx.into())
-            && let Some(raw) = u8a_to_vec(scope, elem)
+        if let Some(elem) = arr.get_index(scope, i)
+            && let Ok(u8a) = v8::Local::<v8::Uint8Array>::try_from(elem)
+            && let Some(store) = super::serializer::copy_store_u8a_to_transfer_store(scope, u8a)
         {
-            stores.push(raw);
+            stores.push(store);
         }
     }
     stores

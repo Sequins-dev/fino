@@ -230,6 +230,24 @@ fn normalize_builtin_path(path: &Path) -> String {
     parts.join("/")
 }
 
+/// Virtual source path → specifier lookup (inverse of `builtin_source_path`),
+/// built once at startup for O(1) relative builtin import resolution.
+fn builtin_specifier_for_path(path: &str) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static MAP: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for (specifier, kind) in all_builtins() {
+            if let BuiltinKind::Source { path, .. } = kind {
+                // Preserve first-match semantics of scanning `all_builtins()`.
+                m.entry(*path).or_insert(*specifier);
+            }
+        }
+        m
+    });
+    map.get(path).copied()
+}
+
 pub(super) fn resolve_builtin_relative(
     referrer_spec: &str,
     specifier: &str,
@@ -241,14 +259,7 @@ pub(super) fn resolve_builtin_relative(
     let mut base = PathBuf::from(referrer_path);
     base.pop();
     let resolved = normalize_builtin_path(&base.join(strip_builtin_extension(specifier)));
-
-    all_builtins().find_map(|(candidate, _)| {
-        if builtin_source_path(candidate) == Some(resolved.as_str()) {
-            Some(*candidate)
-        } else {
-            None
-        }
-    })
+    builtin_specifier_for_path(resolved.as_str())
 }
 
 fn builtin_source_override_root(scope: &mut v8::PinScope) -> Option<PathBuf> {

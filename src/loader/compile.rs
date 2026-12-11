@@ -1,8 +1,10 @@
 //! Module compilation, transpilation, source-map registration, caching, and instantiation.
 
-use std::path::Path;
-
-use oxc_sourcemap::SourceMap;
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+};
 
 use crate::state::{ImportAuthority, ImportDirective, get_state};
 
@@ -308,7 +310,7 @@ pub(super) fn load_registered_builtin<'s>(
                 m
             } else {
                 register_embedded_source_map(scope, spec, source_map_url);
-                compile_builtin_module(scope, code, spec, Some(source_map_url))?
+                compile_cached_builtin_module(scope, spec_key, code, Some(source_map_url))?
             };
             if let Some(id) = m.script_id() {
                 state_rc
@@ -422,19 +424,101 @@ pub fn compile_builtin_module<'s>(
     )
 }
 
-/// Compile a module and bind `authority` to its record.
-///
-/// Static imports read the authority by script id; dynamic imports read the
-/// copy stored in the host-defined options, which page code cannot forge.
-pub fn compile_module_with_authority<'s>(
+type CodeCacheMap = RwLock<HashMap<&'static str, Arc<[u8]>>>;
+
+/// Process-wide immutable V8 bytecode cache for embedded `BuiltinKind::Source`
+/// modules. Keyed by static specifier; each entry's source text and build-time
+/// origin are fixed for the lifetime of the binary.
+static BUILTIN_CODE_CACHE: OnceLock<CodeCacheMap> = OnceLock::new();
+
+fn builtin_code_cache() -> &'static CodeCacheMap {
+    BUILTIN_CODE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(super) static CODE_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static CODE_CACHE_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static CODE_CACHE_REJECTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn seed_code_cache_for_test(spec_key: &'static str, bytes: Arc<[u8]>) {
+    if let Ok(mut map) = builtin_code_cache().write() {
+        map.insert(spec_key, bytes);
+    }
+}
+
+/// Compile an embedded `BuiltinKind::Source` module using the process-wide V8
+/// bytecode cache, producing cached bytecode on first compile and consuming it
+/// on subsequent Isolates (falling back cleanly if V8 rejects cached data).
+pub(super) fn compile_cached_builtin_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    spec_key: &'static str,
     source_text: &str,
-    resource_name: &str,
     source_map_url: Option<&str>,
-    authority: ImportAuthority,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    let module =
-        compile_module_record(scope, source_text, resource_name, source_map_url, authority)?;
+    let authority = ImportAuthority::Builtin;
+    let cached = builtin_code_cache()
+        .read()
+        .ok()
+        .and_then(|map| map.get(spec_key).cloned());
+
+    let module = if let Some(cached_bytes) = cached {
+        let (module, rejected) = compile_module_record_with_cache(
+            scope,
+            source_text,
+            spec_key,
+            source_map_url,
+            authority,
+            Some(&cached_bytes),
+        )?;
+        if rejected {
+            #[cfg(test)]
+            CODE_CACHE_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // V8 automatically fell back to compiling from source. Refresh the
+            // cache entry if this compile can produce a valid code cache.
+            if let Some(fresh) = module.get_unbound_module_script(scope).create_code_cache()
+                && let Ok(mut map) = builtin_code_cache().write()
+            {
+                map.insert(spec_key, Arc::from(&fresh[..]));
+            }
+        } else {
+            #[cfg(test)]
+            CODE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        module
+    } else {
+        #[cfg(test)]
+        CODE_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (module, _) = compile_module_record_with_cache(
+            scope,
+            source_text,
+            spec_key,
+            source_map_url,
+            authority,
+            None,
+        )?;
+        if let Some(fresh) = module.get_unbound_module_script(scope).create_code_cache()
+            && let Ok(mut map) = builtin_code_cache().write()
+        {
+            map.entry(spec_key).or_insert_with(|| Arc::from(&fresh[..]));
+        }
+        module
+    };
+
+    record_module_authority(scope, module, authority);
+    Some(module)
+}
+
+fn record_module_authority(
+    scope: &mut v8::PinScope,
+    module: v8::Local<v8::Module>,
+    authority: ImportAuthority,
+) {
     // Script ids may repeat for recompiled text; never let a stale grant
     // outlive the module it described. A bare isolate has no grants to keep.
     let state_rc = scope
@@ -450,6 +534,22 @@ pub fn compile_module_with_authority<'s>(
             st.module_authority.insert(id, authority);
         }
     }
+}
+
+/// Compile a module and bind `authority` to its record.
+///
+/// Static imports read the authority by script id; dynamic imports read the
+/// copy stored in the host-defined options, which page code cannot forge.
+pub fn compile_module_with_authority<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+    resource_name: &str,
+    source_map_url: Option<&str>,
+    authority: ImportAuthority,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let module =
+        compile_module_record(scope, source_text, resource_name, source_map_url, authority)?;
+    record_module_authority(scope, module, authority);
     Some(module)
 }
 
@@ -460,6 +560,25 @@ fn compile_module_record<'s>(
     source_map_url: Option<&str>,
     authority: ImportAuthority,
 ) -> Option<v8::Local<'s, v8::Module>> {
+    compile_module_record_with_cache(
+        scope,
+        source_text,
+        resource_name,
+        source_map_url,
+        authority,
+        None,
+    )
+    .map(|(module, _)| module)
+}
+
+fn compile_module_record_with_cache<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+    resource_name: &str,
+    source_map_url: Option<&str>,
+    authority: ImportAuthority,
+    cached_bytes: Option<&[u8]>,
+) -> Option<(v8::Local<'s, v8::Module>, bool)> {
     let name = v8::String::new(scope, resource_name)?;
     let source_map_url = source_map_url
         .and_then(|url| v8::String::new(scope, url))
@@ -482,28 +601,43 @@ fn compile_module_record<'s>(
         Some(hdo.into()),
     );
     let source_str = v8::String::new(scope, source_text)?;
-    let mut source = v8::script_compiler::Source::new(source_str, Some(&origin));
-    v8::script_compiler::compile_module(scope, &mut source)
+    if let Some(bytes) = cached_bytes {
+        let cached_data = v8::script_compiler::CachedData::new(bytes);
+        let mut source = v8::script_compiler::Source::new_with_cached_data(
+            source_str,
+            Some(&origin),
+            cached_data,
+        );
+        let module = v8::script_compiler::compile_module2(
+            scope,
+            &mut source,
+            v8::script_compiler::CompileOptions::ConsumeCodeCache,
+            v8::script_compiler::NoCacheReason::NoReason,
+        )?;
+        let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
+        Some((module, rejected))
+    } else {
+        let mut source = v8::script_compiler::Source::new(source_str, Some(&origin));
+        let module = v8::script_compiler::compile_module(scope, &mut source)?;
+        Some((module, false))
+    }
 }
 
-pub fn register_source_map(scope: &mut v8::PinScope, resource_name: &str, map: SourceMap) {
-    get_state(scope).borrow_mut().source_maps.insert(
-        resource_name.to_string(),
-        crate::state::SourceMapCache::new(map),
-    );
-}
-
-/// Decode and register a runtime-produced source map, returning the `data:`
-/// URL to compile the module with, or `None` when the JSON is not a map.
+/// Register a runtime-produced source map JSON string without decoding or
+/// base64-encoding it eagerly; stack-trace mapping and `getSourceMap` parse
+/// it lazily on first use, matching embedded builtins.
 pub fn register_source_map_from_json(
     scope: &mut v8::PinScope,
     resource_name: &str,
     source_map_json: &str,
 ) -> Option<String> {
-    let map = SourceMap::from_json_string(source_map_json).ok()?;
-    let url = map.to_data_url();
-    register_source_map(scope, resource_name, map);
-    Some(url)
+    if !source_map_json.is_empty() {
+        get_state(scope).borrow_mut().source_maps.insert(
+            resource_name.to_string(),
+            crate::state::SourceMapCache::from_json(source_map_json.to_string()),
+        );
+    }
+    None
 }
 
 /// Register a builtin's build-time source map without decoding it; stack-trace

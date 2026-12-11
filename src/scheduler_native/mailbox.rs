@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{Mutex, OnceLock, atomic::AtomicU64},
 };
 
@@ -60,6 +60,16 @@ pub(super) fn request_scheduler_poll(owner: u32, delay_ms: f64) {
     mailbox().notify();
 }
 
+/// Number of `f64` slots per readiness change in `takeSharedReadinessChanges`.
+///
+/// Layout: `ident`, `filter`, `flags`, `fflags`, `data`, `udata`,
+/// `cancel_owner` (`-1` if none), `control_bits` (bit 0 = `scheduler_wake`,
+/// bit 1 = `scheduler_poll`), `borrowed_fd` (`-1` if none), `trace_id`.
+pub(super) const CHANGE_SLOTS: usize = 10;
+
+pub(super) const CONTROL_SCHEDULER_WAKE: u32 = 1;
+pub(super) const CONTROL_SCHEDULER_POLL: u32 = 2;
+
 /// Number of `f64` slots per routed readiness completion.
 ///
 /// A completion carries seven readiness scalars and one diagnostic operation ID.
@@ -82,18 +92,32 @@ pub(super) struct MailboxInner {
     pub(super) events: HashMap<u32, Vec<ReadinessCompletion>>,
 }
 
+/// Duplicate a descriptor with `FD_CLOEXEC` outside any mailbox lock so a
+/// queued registration names the same open file even if its Realm closes and
+/// reuses the original number before the controller runs.
+pub(super) fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
+    let borrowed = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if borrowed < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a fresh owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(borrowed) })
+}
+
 impl MailboxInner {
+    /// Record an already-duplicated descriptor in the mailbox table.
+    pub(super) fn track_borrowed_fd(&mut self, owned: OwnedFd) -> RawFd {
+        let fd = owned.as_raw_fd();
+        self.borrowed_fds.insert(fd, owned);
+        fd
+    }
+
     /// A queued registration must name the same open file even if its Realm
     /// closes and reuses the original number before the controller runs.
+    #[cfg(test)]
     pub(super) fn borrow_fd(&mut self, fd: RawFd) -> std::io::Result<RawFd> {
-        let borrowed = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if borrowed < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: fcntl returned a fresh descriptor owned by this mailbox.
-        self.borrowed_fds
-            .insert(borrowed, unsafe { OwnedFd::from_raw_fd(borrowed) });
-        Ok(borrowed)
+        let owned = dup_cloexec(fd)?;
+        Ok(self.track_borrowed_fd(owned))
     }
 }
 

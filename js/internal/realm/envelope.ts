@@ -90,6 +90,11 @@ const VERSION = 1;
 const HEADER_BYTES = 10;
 
 const KIND_VALUES = new Set<number>(Object.values(EnvelopeKind));
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+// Reusable 8-byte float64/uint8 union to encode/decode correlation IDs without
+// allocating a `DataView` per frame.
+const CORRELATION_F64 = new Float64Array(1);
+const CORRELATION_U8 = new Uint8Array(CORRELATION_F64.buffer);
 
 /** An ordinary application message, the default when no header is present. */
 export function messageEnvelope(): Envelope {
@@ -107,10 +112,28 @@ export function messageEnvelope(): Envelope {
  */
 export function encodeEnvelope(envelope: Envelope): Uint8Array {
   const bytes = new Uint8Array(HEADER_BYTES);
-  const view = new DataView(bytes.buffer);
-  view.setUint8(0, VERSION);
-  view.setUint8(1, envelope.kind);
-  view.setFloat64(2, envelope.correlation, true);
+  bytes[0] = VERSION;
+  bytes[1] = envelope.kind;
+  CORRELATION_F64[0] = envelope.correlation;
+  if (IS_LITTLE_ENDIAN) {
+    bytes[2] = CORRELATION_U8[0]!;
+    bytes[3] = CORRELATION_U8[1]!;
+    bytes[4] = CORRELATION_U8[2]!;
+    bytes[5] = CORRELATION_U8[3]!;
+    bytes[6] = CORRELATION_U8[4]!;
+    bytes[7] = CORRELATION_U8[5]!;
+    bytes[8] = CORRELATION_U8[6]!;
+    bytes[9] = CORRELATION_U8[7]!;
+  } else {
+    bytes[2] = CORRELATION_U8[7]!;
+    bytes[3] = CORRELATION_U8[6]!;
+    bytes[4] = CORRELATION_U8[5]!;
+    bytes[5] = CORRELATION_U8[4]!;
+    bytes[6] = CORRELATION_U8[3]!;
+    bytes[7] = CORRELATION_U8[2]!;
+    bytes[8] = CORRELATION_U8[1]!;
+    bytes[9] = CORRELATION_U8[0]!;
+  }
   return bytes;
 }
 
@@ -131,9 +154,27 @@ export function encodeEnvelope(envelope: Envelope): Uint8Array {
  */
 export function decodeEnvelope(header: Uint8Array | undefined): Envelope {
   if (header === undefined || header.byteLength < HEADER_BYTES) return messageEnvelope();
-  const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  if (view.getUint8(0) !== VERSION) return messageEnvelope();
-  const kind = view.getUint8(1);
+  if (header[0] !== VERSION) return messageEnvelope();
+  const kind = header[1]!;
   if (!KIND_VALUES.has(kind)) return messageEnvelope();
-  return { kind: kind as EnvelopeKindValue, correlation: view.getFloat64(2, true) };
+  if (IS_LITTLE_ENDIAN) {
+    CORRELATION_U8[0] = header[2]!;
+    CORRELATION_U8[1] = header[3]!;
+    CORRELATION_U8[2] = header[4]!;
+    CORRELATION_U8[3] = header[5]!;
+    CORRELATION_U8[4] = header[6]!;
+    CORRELATION_U8[5] = header[7]!;
+    CORRELATION_U8[6] = header[8]!;
+    CORRELATION_U8[7] = header[9]!;
+  } else {
+    CORRELATION_U8[7] = header[2]!;
+    CORRELATION_U8[6] = header[3]!;
+    CORRELATION_U8[5] = header[4]!;
+    CORRELATION_U8[4] = header[5]!;
+    CORRELATION_U8[3] = header[6]!;
+    CORRELATION_U8[2] = header[7]!;
+    CORRELATION_U8[1] = header[8]!;
+    CORRELATION_U8[0] = header[9]!;
+  }
+  return { kind: kind as EnvelopeKindValue, correlation: CORRELATION_F64[0]! };
 }

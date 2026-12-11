@@ -6,7 +6,7 @@ use std::{
     os::fd::RawFd,
     rc::Rc,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -23,7 +23,7 @@ use crate::{
 use super::{
     diagnostics::{realm_phase, trace_readiness},
     mailbox::{ReadinessChange, mailbox},
-    pool::{PoolShared, owner_pools},
+    pool::{PoolShared, owner_pools, process_pool},
 };
 
 pub(super) struct Workload {
@@ -154,11 +154,7 @@ impl ScheduledRealmState {
         // V8's interrupt cannot wake a parked reactor worker. The parent port
         // may already be closed after call(), so no control frame can provide
         // that wake either. Queue this owner after publishing the request.
-        let pool = owner_pools()
-            .lock()
-            .unwrap()
-            .get(&self.owner)
-            .and_then(Weak::upgrade);
+        let pool = process_pool().lock().unwrap().clone();
         if let Some(pool) = pool {
             pool.signal(self.owner);
         }

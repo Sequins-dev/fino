@@ -14,7 +14,7 @@ pub use compile::{
     register_embedded_source_map,
 };
 #[allow(unused_imports)]
-pub use compile::{compile_source_module, register_source_map, register_source_map_from_json};
+pub use compile::{compile_source_module, register_source_map_from_json};
 pub(crate) use hooks::import_unattributed_user;
 #[allow(unused_imports)]
 pub use hooks::loader_hooks_module;

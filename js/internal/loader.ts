@@ -52,10 +52,9 @@ import {
   registerTranspile,
   getPackageMap,
   importDirective,
+  loadBuiltinSync,
 } from 'internal:loader-hooks';
 import { transpile as transpileTypeScript } from 'fino:format/typescript';
-import { compileMdx } from 'fino:format/mdx';
-import { parseSqlModule, toSqlModuleSource } from 'fino:database/sql';
 // Resolution runs inside the importing Realm, whose code may replace any
 // builtin method. Everything below that runs per import uses only intrinsics
 // from `internal:primordials`, captured before user code exists, so a guest
@@ -707,6 +706,43 @@ function initImportMeta(
  * Throws if compilation fails, joining the underlying diagnostic messages into
  * the error (with a generic fallback message when none are reported).
  */
+type CompileMdxFn = (
+  source: string,
+  options?: { filename?: string },
+) => {
+  ok: boolean;
+  code: string;
+  map: string;
+  diagnostics: Array<{ line: number; column: number; message: string }>;
+};
+
+interface SqlModuleHelper {
+  parseSqlModule: (source: string, options?: { source?: string }) => unknown;
+  toSqlModuleSource: (parsed: unknown) => string;
+}
+
+let cachedCompileMdx: CompileMdxFn | null = null;
+let cachedSqlModule: SqlModuleHelper | null = null;
+
+function getCompileMdx(): CompileMdxFn {
+  if (cachedCompileMdx === null) {
+    const mod = loadBuiltinSync('fino:format/mdx') as { compileMdx: CompileMdxFn };
+    cachedCompileMdx = mod.compileMdx;
+  }
+  return cachedCompileMdx;
+}
+
+function getSqlModule(): SqlModuleHelper {
+  if (cachedSqlModule === null) {
+    const mod = loadBuiltinSync('fino:database/sql') as unknown as SqlModuleHelper;
+    cachedSqlModule = {
+      parseSqlModule: mod.parseSqlModule,
+      toSqlModuleSource: mod.toSqlModuleSource,
+    };
+  }
+  return cachedSqlModule;
+}
+
 function transpile(
   source: string,
   filename: string,
@@ -715,7 +751,7 @@ function transpile(
   map: string;
 } {
   if (StringPrototypeEndsWith(filename, '.mdx')) {
-    const result = compileMdx(source, { filename });
+    const result = getCompileMdx()(source, { filename });
     if (!result.ok) {
       throw new Error(
         result.diagnostics
@@ -729,6 +765,7 @@ function transpile(
     };
   }
   if (StringPrototypeEndsWith(filename, '.sql')) {
+    const { parseSqlModule, toSqlModuleSource } = getSqlModule();
     const generated = toSqlModuleSource(parseSqlModule(source, { source: filename }));
     const result = transpileTypeScript(generated, { filename: filename + '.ts' });
     if (!result.ok) {

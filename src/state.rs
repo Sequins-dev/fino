@@ -26,8 +26,11 @@ pub fn source_map_json_from_data_url(url: &str) -> Option<String> {
 
 /// Where a registered source map comes from before it is first needed.
 enum SourceMapSource {
-    /// A map the loader already decoded, such as one for a transpiled user module.
+    /// A map the loader already decoded.
+    #[cfg(test)]
     Decoded(SourceMap),
+    /// A runtime-produced source map JSON string, parsed lazily on first use.
+    Json(String),
     /// A builtin's map embedded at build time as a `data:` URL.
     Embedded(&'static str),
 }
@@ -63,8 +66,14 @@ pub struct SourceMapCache {
 }
 
 impl SourceMapCache {
+    #[cfg(test)]
     pub fn new(map: SourceMap) -> Self {
         Self::from_source(SourceMapSource::Decoded(map))
+    }
+
+    /// Register a raw JSON source map string without parsing it until first use.
+    pub fn from_json(json: String) -> Self {
+        Self::from_source(SourceMapSource::Json(json))
     }
 
     /// Register a build-time `data:` URL without decoding it.
@@ -83,7 +92,9 @@ impl SourceMapCache {
         self.indexed
             .get_or_init(|| {
                 let map = match self.source.borrow_mut().take()? {
+                    #[cfg(test)]
                     SourceMapSource::Decoded(map) => map,
+                    SourceMapSource::Json(json) => SourceMap::from_json_string(&json).ok()?,
                     SourceMapSource::Embedded(url) => {
                         let json = source_map_json_from_data_url(url)?;
                         SourceMap::from_json_string(&json).ok()?
@@ -644,6 +655,10 @@ pub struct FinoState {
     pub uses_process_readiness: bool,
     /// Reports whether a quiescent scheduled workload still needs polling.
     pub scheduler_polling_fn: Option<v8::Global<v8::Function>>,
+    /// Cached per-isolate empty `Float64Array` returned by empty readiness
+    /// batch drains (`takeSharedLoopEvents`, `takeSharedReadinessChanges`) to
+    /// avoid allocating on idle ticks.
+    pub empty_f64_array: Option<v8::Global<v8::Float64Array>>,
 
     // ---------------------------------------------------------------------------
     // Pending synchronous call (set by JS scheduleSync() from internal:async-context)
@@ -823,6 +838,7 @@ impl FinoState {
             scheduler_workload_owner: 0,
             uses_process_readiness: false,
             scheduler_polling_fn: None,
+            empty_f64_array: None,
             sync_call_fn: None,
             sync_call_resolver: None,
             offload_calls: std::collections::VecDeque::new(),
@@ -900,6 +916,7 @@ impl FinoState {
             scheduler_workload_owner: 0,
             uses_process_readiness: false,
             scheduler_polling_fn: None,
+            empty_f64_array: None,
             sync_call_fn: None,
             sync_call_resolver: None,
             offload_calls: std::collections::VecDeque::new(),
@@ -1106,6 +1123,28 @@ mod tests {
             embedded.map().map(SourceMap::to_json_string),
             decoded.map().map(SourceMap::to_json_string)
         );
+    }
+
+    #[test]
+    fn lazy_json_source_map_decodes_on_first_use_and_handles_invalid_json() {
+        let decoded = SourceMapCache::new(SourceMap::from_json_string(MAP_JSON).unwrap());
+        let lazy = SourceMapCache::from_json(MAP_JSON.to_string());
+        assert!(
+            lazy.indexed.get().is_none(),
+            "JSON source map must not be parsed eagerly at registration"
+        );
+        for (line, col) in [(0, 0), (0, 5), (1, 2), (1, 9), (1, 0), (2, 0)] {
+            assert_eq!(lazy.lookup(line, col), decoded.lookup(line, col));
+        }
+        assert_eq!(
+            lazy.map().map(SourceMap::to_json_string),
+            decoded.map().map(SourceMap::to_json_string)
+        );
+
+        let broken = SourceMapCache::from_json("{\"version\":".to_string());
+        assert!(broken.indexed.get().is_none());
+        assert_eq!(broken.lookup(0, 0), None);
+        assert!(broken.map().is_none());
     }
 
     #[test]
