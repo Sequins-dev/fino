@@ -646,6 +646,29 @@ describe('BytesReader', () => {
     await t.rejects(() => pending, /stop-read/, 'aborted read rejects with the abort reason');
     t.equal(reader.pending, null, 'aborted read is removed from the source pending slot');
   });
+  it('readUntil enforces max < 256, exact boundary, and max > 256 without off-by-one', async (t) => {
+    const LF = new Uint8Array([0x0a]);
+    // max < 256: 20-byte line with \n at index 19 must throw when max = 10.
+    const smallOver = new MemoryBytesReader([new TextEncoder().encode('0123456789abcdefghi\n')]);
+    await t.rejects(
+      () => smallOver.readUntil(LF, 10),
+      /max 10 bytes exceeded/,
+      'enforces max even when max < 256',
+    );
+    // Exact boundary: 10 bytes including delimiter succeeds.
+    const smallExact = new MemoryBytesReader([new TextEncoder().encode('012345678\nrest')]);
+    const exact = await smallExact.readUntil(LF, 10);
+    t.equal(new TextDecoder().decode(exact!), '012345678\n');
+    // Boundary + 1: 11 bytes including delimiter rejects.
+    const smallPlusOne = new MemoryBytesReader([new TextEncoder().encode('0123456789\n')]);
+    await t.rejects(() => smallPlusOne.readUntil(LF, 10), /max 10 bytes exceeded/);
+    // max > 256: 300 bytes succeeds, 301 bytes rejects (does not permit max + 1).
+    const bigExact = new MemoryBytesReader([new TextEncoder().encode(`${'a'.repeat(299)}\n`)]);
+    const bigOut = await bigExact.readUntil(LF, 300);
+    t.equal(bigOut?.byteLength, 300);
+    const bigOver = new MemoryBytesReader([new TextEncoder().encode(`${'a'.repeat(300)}\n`)]);
+    await t.rejects(() => bigOver.readUntil(LF, 300), /max 300 bytes exceeded/);
+  });
 });
 describe('BufferedBytesReader', () => {
   it('peek, scanBuffered, and takeBuffered inspect without over-consuming', async (t) => {
@@ -1445,6 +1468,127 @@ describe('FdReader / FdWriter', { exclusive: true }, () => {
       t.ok(
         received.every((byte, index) => byte === expected[index]),
         'partial writes stay in call order instead of interleaving',
+      );
+    } finally {
+      await writer.close().catch(() => {});
+      pipe.closeRead();
+      pipe.closeWrite();
+    }
+  });
+  it('FdReader rejects pre-aborted signals on regular files before reading', async (t) => {
+    const fs = new DiskFileSystem();
+    const path = `/tmp/fino-fdreader-abort-${crypto.randomUUID()}.txt`;
+    await fs.writeFile(path, new TextEncoder().encode('hello file'));
+    const pathBuf = new TextEncoder().encode(`${path}\0`).buffer;
+    const fd = lib.symbols.open(pathBuf, 0) as number;
+    t.ok(fd >= 0, 'opened regular file');
+    const reader = new FdReader(fd, () => {
+      lib.symbols.close(fd);
+    });
+    try {
+      const reason = new Error('pre-aborted file read');
+      await t.rejects(
+        () => reader.read({ signal: AbortSignal.abort(reason) }),
+        /pre-aborted file read/,
+        'regular-file FdReader honors already-aborted AbortSignal',
+      );
+      const data = await readValue(reader.readAtMost(10));
+      t.equal(new TextDecoder().decode(data!), 'hello file', 'aborted read consumed no file bytes');
+    } finally {
+      await reader.close();
+      await fs.unlink(path).catch(() => {});
+    }
+  });
+  it('FdReader retries read(2) on EINTR instead of truncating as EOF', async (t) => {
+    const pipe = makePipe();
+    t.equal(rawWrite(pipe.writeFd, new TextEncoder().encode('x')), 1);
+    let attempts = 0;
+    let currentErrno = 0;
+    const reader = new FdReader(pipe.readFd, () => pipe.closeRead(), {
+      symbols: {
+        read(_fd, buf) {
+          attempts++;
+          if (attempts <= 2) {
+            currentErrno = 4; // EINTR
+            return -1;
+          }
+          const bytes = new TextEncoder().encode('ok');
+          buf.set(bytes, 0);
+          return bytes.byteLength;
+        },
+      },
+      errno: () => currentErrno,
+    });
+    try {
+      const out = await readValue(reader.readAtMost(2));
+      t.equal(attempts, 3, 'read(2) retried across two EINTR failures');
+      t.equal(new TextDecoder().decode(out!), 'ok', 'returned bytes instead of EOF');
+    } finally {
+      await reader.close();
+      pipe.closeRead();
+      pipe.closeWrite();
+    }
+  });
+  it('FdWriter retries write(2) and writev(2) on EINTR', async (t) => {
+    let writeAttempts = 0;
+    let writevAttempts = 0;
+    let currentErrno = 0;
+    const written: number[] = [];
+    const writer = new FdWriter(1, () => {}, {
+      symbols: {
+        write(_fd, buf, len) {
+          writeAttempts++;
+          if (writeAttempts === 1) {
+            currentErrno = 4; // EINTR
+            return -1;
+          }
+          for (let i = 0; i < len; i++) written.push(buf[i]!);
+          return len;
+        },
+        writev(_fd, _iov, count) {
+          writevAttempts++;
+          if (writevAttempts <= 2) {
+            currentErrno = 4; // EINTR
+            return -1;
+          }
+          return count * 40_000;
+        },
+      },
+      errno: () => currentErrno,
+    });
+    await writer.write(new Uint8Array([1, 2, 3]));
+    await writer.flush();
+    t.equal(writeAttempts, 2, 'doFlush retried write(2) on EINTR');
+    t.deepEqual(written, [1, 2, 3]);
+
+    const v1 = new Uint8Array(40_000).fill(7);
+    const v2 = new Uint8Array(40_000).fill(8);
+    await writer.writev([v1, v2], 2);
+    t.equal(writevAttempts, 3, 'writev(2) retried across two EINTR failures');
+    await writer.close();
+  });
+  it('FdWriter abortive close cancels an in-flight loop.writable waiter', async (t) => {
+    const pipe = makePipe();
+    const writer = new FdWriter(pipe.writeFd, () => pipe.closeWrite());
+    const payload = patternedBytes(96 * 1024);
+    try {
+      const fillerBytes = fillPipe(pipe.writeFd);
+      t.ok(fillerBytes > 0, 'pipe filled so write parks on loop.writable');
+      const beforeWrites = loop._activeHandleCounts().writes;
+      const writeP = writer.write(payload);
+      // Let write() enter EAGAIN and park on loop.writableOrAbort.
+      await loop.timeout(10);
+      const closeP = writer.close(new Error('abort write'));
+      await t.rejects(
+        () => withTimeout(writeP, 'aborted fd write'),
+        /Writer closed during write/,
+        'in-flight write rejects when writer closes with error',
+      );
+      await withTimeout(closeP, 'aborted fd writer close');
+      t.equal(
+        loop._activeHandleCounts().writes,
+        beforeWrites,
+        'in-flight loop.writable waiter was cancelled on close',
       );
     } finally {
       await writer.close().catch(() => {});

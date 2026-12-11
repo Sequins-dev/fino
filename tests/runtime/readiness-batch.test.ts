@@ -205,5 +205,42 @@ describe('Readiness registration batches', () => {
         ring.destroy();
       }
     });
+    it('re-arms persistent reads with distinct userData, cancels wait timers, and guards destroy()', async (t) => {
+      const uring = await import('internal:runtime/io_uring');
+      const libc = dlopen('libc.so.6', {
+        socketpair: { parameters: ['i32', 'i32', 'i32', 'buffer'], result: 'i32' },
+        write: { parameters: ['i32', 'buffer', 'u64'], result: 'i64' },
+        close: { parameters: ['i32'], result: 'i32' },
+      });
+      const descriptors = new Int32Array(2);
+      t.equal(libc.symbols.socketpair(1, 1 | 2048, 0, descriptors.buffer), 0);
+      const readFd = descriptors[0]!;
+      const writeFd = descriptors[1]!;
+      const ring = uring.create(16);
+      try {
+        const byte = new Uint8Array([42]);
+        t.equal(Number(libc.symbols.write(writeFd, byte, 1)), 1);
+
+        ring.addPersistentRead(readFd, 9999);
+        const first = ring.wait(1000);
+        t.ok(first.some((e) => e.filter === uring.EVFILT_READ && e.ident === 9999));
+        const second = ring.wait(1000);
+        t.ok(second.some((e) => e.filter === uring.EVFILT_READ && e.ident === 9999));
+
+        // 100 fast early wait(60_000) wakeups must not accumulate wait timers.
+        for (let i = 0; i < 100; i++) {
+          ring.wait(60_000);
+        }
+        t.equal(ring._pendingWaitTimers, 0, 'early wakeups do not leak wait timers');
+
+        ring.removeRead(readFd);
+        ring.flush();
+      } finally {
+        ring.destroy();
+        ring.destroy();
+        libc.symbols.close(readFd);
+        libc.symbols.close(writeFd);
+      }
+    });
   }
 });

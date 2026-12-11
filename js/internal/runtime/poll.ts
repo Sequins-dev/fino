@@ -11,7 +11,7 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
-import { LIBC } from 'internal:io/platform';
+import { errnoFn, LIBC, readErrno } from 'internal:io/platform';
 import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
 import { elapsedMillis } from 'internal:runtime/clock';
 import {
@@ -35,16 +35,39 @@ function openLib() {
     open: { parameters: ['buffer', 'i32', 'i32'], result: 'i32' },
     read: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' },
     close: { parameters: ['i32'], result: 'i32' },
+    [errnoFn]: { parameters: [], result: 'pointer' },
   });
 }
 
 type PollLib = ReturnType<typeof openLib>;
+
+/** Optional syscall hooks for deterministic `PollBackend` tests. @internal */
+export interface PollBackendDeps {
+  poll(fds: ArrayBuffer, nfds: number, timeoutMs: number): number | bigint;
+  open(path: ArrayBuffer, flags: number, mode: number): number | bigint;
+  read(fd: number, buf: ArrayBuffer, len: number): number | bigint;
+  close(fd: number): number | bigint;
+  errno(): number;
+}
 
 let _lib: PollLib | null = null;
 function getLib(): PollLib {
   return (_lib ??= openLib());
 }
 
+function defaultDeps(): PollBackendDeps {
+  const lib = getLib();
+  return {
+    poll: (fds, nfds, timeoutMs) => lib.symbols.poll(fds, nfds, timeoutMs),
+    open: (path, flags, mode) => lib.symbols.open(path, flags, mode),
+    read: (fd, buf, len) => lib.symbols.read(fd, buf, len),
+    close: (fd) => lib.symbols.close(fd),
+    errno: () => readErrno(lib),
+  };
+}
+
+const EINTR = 4;
+const MAX_POLL_TIMEOUT_MS = 0x7fffffff;
 const POLLIN = 1;
 const POLLOUT = 4;
 const POLLERR = 8;
@@ -73,7 +96,7 @@ function readPollEvent(view: DataView, index: number): { fd: number; revents: nu
  */
 export class PollBackend implements LoopBackend {
   readonly kind = 'poll' as const;
-  readonly #lib: PollLib;
+  readonly #deps: PollBackendDeps;
   readonly #reads = new Map<number, PollWatch>();
   readonly #writes = new Map<number, PollWatch>();
   readonly #persistentReads = new Map<number, PollWatch>();
@@ -83,8 +106,8 @@ export class PollBackend implements LoopBackend {
   readonly #signalFdToSig = new Map<number, number>();
   readonly #signalFdToToken = new Map<number, number>();
 
-  constructor() {
-    this.#lib = getLib();
+  constructor(deps: PollBackendDeps = defaultDeps()) {
+    this.#deps = deps;
   }
 
   /** Register a one-shot watch for read readiness on `fd`. */
@@ -154,13 +177,13 @@ export class PollBackend implements LoopBackend {
   }
 
   #nextTimerDelay(timeoutMs: number | null): number {
-    let delay = timeoutMs ?? -1;
+    let delay = timeoutMs === null ? -1 : Math.max(0, timeoutMs);
     const now = elapsedMillis();
     for (const deadline of this.#timers.values()) {
       const timerDelay = Math.max(0, Math.ceil(deadline - now));
       delay = delay < 0 ? timerDelay : Math.min(delay, timerDelay);
     }
-    return delay < 0 ? -1 : Math.ceil(delay);
+    return delay < 0 ? -1 : Math.min(MAX_POLL_TIMEOUT_MS, Math.max(0, Math.ceil(delay)));
   }
 
   #buildPollList(): Array<{ fd: number; events: number }> {
@@ -181,7 +204,7 @@ export class PollBackend implements LoopBackend {
   wait(timeoutMs: number | null = null): LoopEvent[] {
     const events = this.#completions.splice(0);
     this.#drainDueTimers(elapsedMillis(), events);
-    if (events.length > 0 || timeoutMs === 0) return events;
+    if (events.length > 0) return events;
     const entries = this.#buildPollList();
     const pollTimeout = this.#nextTimerDelay(timeoutMs);
     const buf = new ArrayBuffer(Math.max(1, entries.length) * 8);
@@ -192,7 +215,19 @@ export class PollBackend implements LoopBackend {
       view.setInt16(base + 4, entries[i]!.events, true);
       view.setInt16(base + 6, 0, true);
     }
-    const rc = Number(this.#lib.symbols.poll(buf, entries.length, pollTimeout));
+    const deadline = pollTimeout > 0 ? elapsedMillis() + pollTimeout : null;
+    let currentTimeout = pollTimeout;
+    let rc: number;
+    while (true) {
+      rc = Number(this.#deps.poll(buf, entries.length, currentTimeout));
+      if (rc >= 0 || this.#deps.errno() !== EINTR) break;
+      if (deadline !== null) {
+        currentTimeout = Math.min(
+          MAX_POLL_TIMEOUT_MS,
+          Math.max(0, Math.ceil(deadline - elapsedMillis())),
+        );
+      }
+    }
     if (rc < 0) return events;
     this.#drainDueTimers(elapsedMillis(), events);
     if (rc === 0) return events;
@@ -203,7 +238,7 @@ export class PollBackend implements LoopBackend {
       const signo = this.#signalFdToSig.get(fd);
       if (signo !== undefined && readiness & POLLIN) {
         const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
-        this.#lib.symbols.read(fd, drained, SIGNAL_DRAIN_SIZE);
+        this.#deps.read(fd, drained, SIGNAL_DRAIN_SIZE);
         events.push({
           ident: signo,
           udata: this.#signalFdToToken.get(fd) ?? signo,
@@ -225,18 +260,17 @@ export class PollBackend implements LoopBackend {
             data: 0,
             res: readiness,
           });
-        } else {
-          const persistent = this.#persistentReads.get(fd);
-          if (persistent !== undefined) {
-            events.push({
-              ident: persistent.fd,
-              udata: persistent.userData,
-              filter: EVFILT_READ,
-              flags: 0,
-              data: 0,
-              res: readiness,
-            });
-          }
+        }
+        const persistent = this.#persistentReads.get(fd);
+        if (persistent !== undefined) {
+          events.push({
+            ident: persistent.fd,
+            udata: persistent.userData,
+            filter: EVFILT_READ,
+            flags: 0,
+            data: 0,
+            res: readiness,
+          });
         }
       }
       if (readiness & POLLOUT) {
@@ -273,19 +307,19 @@ export class PollBackend implements LoopBackend {
 
   /** Perform `open(2)` inline and queue an `EVFILT_COMPLETION` event. */
   asyncOpen(pathBuf: ArrayBuffer, flags: number, mode: number, userData: number): void {
-    const fd = Number(this.#lib.symbols.open(pathBuf, flags, mode));
+    const fd = Number(this.#deps.open(pathBuf, flags, mode));
     this.#completions.push({ ident: userData, filter: EVFILT_COMPLETION, flags: 0, res: fd });
   }
 
   /** Perform `read(2)` inline and queue an `EVFILT_COMPLETION` event. */
   asyncRead(fd: number, buf: ArrayBuffer, len: number, userData: number): void {
-    const n = Number(this.#lib.symbols.read(fd, buf, len));
+    const n = Number(this.#deps.read(fd, buf, len));
     this.#completions.push({ ident: userData, filter: EVFILT_COMPLETION, flags: 0, res: n });
   }
 
   /** Perform `close(2)` inline and queue an `EVFILT_COMPLETION` event. */
   asyncClose(fd: number, userData: number): void {
-    const rc = Number(this.#lib.symbols.close(fd));
+    const rc = Number(this.#deps.close(fd));
     this.#completions.push({ ident: userData, filter: EVFILT_COMPLETION, flags: 0, res: rc });
   }
 

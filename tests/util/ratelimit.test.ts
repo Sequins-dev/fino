@@ -477,4 +477,49 @@ describe('fino:ratelimit acquire, wait, and telemetry', () => {
     }
     t.ok(performance.now() - wallStart < 30_000, 'no real hours elapsed');
   });
+
+  it('clamps backwards clock skew in sliding-window so used never exceeds previous + value', async (t) => {
+    const c = clock(0);
+    const limiter = new RateLimiter({
+      limit: 10,
+      windowMs: 100,
+      algorithm: 'sliding-window',
+      clock: c.read,
+    });
+    // Spend 4 in window 1, then advance to window 2 and spend 2 (previous=4, value=2).
+    t.equal((await limiter.take('k', { cost: 4 })).allowed, true);
+    c.now = 100;
+    t.equal((await limiter.take('k', { cost: 2 })).allowed, true);
+
+    // Step clock backwards by windowMs / 2; overlap must clamp to 1.0 (used = 6, not 8).
+    c.now = 50;
+    const decision = await limiter.take('k', { cost: 4 });
+    t.equal(decision.allowed, true, 'backwards clock skew does not over-count previous window');
+    t.equal(decision.remaining, 0);
+  });
+
+  it('clamps fixed-window remaining to >= 0 when limit is lower than stored usage', async (t) => {
+    const c = clock(1_000);
+    const store = memoryStore();
+    const higher = new RateLimiter({
+      store,
+      namespace: 'shared-fw',
+      limit: 10,
+      windowMs: 100,
+      algorithm: 'fixed-window',
+      clock: c.read,
+    });
+    const lower = new RateLimiter({
+      store,
+      namespace: 'shared-fw',
+      limit: 5,
+      windowMs: 100,
+      algorithm: 'fixed-window',
+      clock: c.read,
+    });
+    await higher.take('k', { cost: 8 });
+    const denied = await lower.take('k', { cost: 1 });
+    t.equal(denied.allowed, false);
+    t.equal(denied.remaining, 0, 'remaining is clamped to 0 instead of going negative');
+  });
 });

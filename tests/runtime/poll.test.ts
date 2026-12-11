@@ -113,4 +113,72 @@ describe('internal:runtime/poll', () => {
       loop.destroy();
     }
   });
+
+  it('poll() and wait(0) invoke non-blocking poll(2) and deliver simultaneous one-shot + persistent reads', (t) => {
+    const loop = poll.create();
+    const [readFd, writeFd] = makePipe();
+    try {
+      const payload = new Uint8Array([99]);
+      t.equal(Number(libc.symbols.write(writeFd, payload.buffer, 1)), 1);
+
+      // Both a one-shot read and a persistent read on the same fd must fire on poll() / wait(0).
+      loop.addRead(readFd, 1001);
+      loop.addPersistentRead(readFd, 2002);
+      const events = loop.poll();
+      t.equal(events.length, 2, 'poll() delivers both one-shot and persistent read watches');
+      t.deepEqual(
+        events.map((ev) => ({ filter: ev.filter, ident: ev.ident, udata: ev.udata })),
+        [
+          { filter: poll.EVFILT_READ, ident: readFd, udata: 1001 },
+          { filter: poll.EVFILT_READ, ident: readFd, udata: 2002 },
+        ],
+      );
+
+      // Next non-blocking wait(0) delivers only the surviving persistent read.
+      const again = loop.wait(0);
+      t.equal(again.length, 1, 'wait(0) still polls the persistent read watch');
+      t.equal(again[0]?.udata, 2002);
+    } finally {
+      libc.symbols.close(readFd);
+      libc.symbols.close(writeFd);
+      loop.destroy();
+    }
+  });
+
+  it('clamps pollTimeout to i32 max and retries poll(2) on EINTR', (t) => {
+    const seenTimeouts: number[] = [];
+    let pollCalls = 0;
+    let currentErrno = 0;
+    const backend = new poll.PollBackend({
+      poll(fds, nfds, timeoutMs) {
+        seenTimeouts.push(timeoutMs);
+        pollCalls++;
+        if (pollCalls <= 2) {
+          currentErrno = 4; // EINTR
+          return -1;
+        }
+        if (nfds > 0) {
+          const view = new DataView(fds);
+          view.setInt16(6, 1, true); // POLLIN
+          return 1;
+        }
+        return 0;
+      },
+      open: () => -1,
+      read: () => 0,
+      close: () => 0,
+      errno: () => currentErrno,
+    });
+    try {
+      backend.addRead(7, 777);
+      const events = backend.wait(3_000_000_000);
+      t.equal(pollCalls, 3, 'poll(2) retried across two EINTR responses');
+      t.equal(seenTimeouts[0], 0x7fffffff, 'timeout > INT32_MAX is clamped to 0x7fffffff');
+      t.equal(events.length, 1, 'event delivered after EINTR retry');
+      t.equal(events[0]?.ident, 7);
+      t.equal(events[0]?.udata, 777);
+    } finally {
+      backend.destroy();
+    }
+  });
 });

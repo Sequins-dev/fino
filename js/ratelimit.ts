@@ -460,7 +460,7 @@ export class RateLimiter {
       return {
         allowed: false,
         next: current,
-        remaining: limit - current.value,
+        remaining: Math.max(0, limit - current.value),
         retryAfterMs: Math.min(windowMs, Math.max(0, resetAt - now)),
         resetAt,
         ttlMs: resetAt - now,
@@ -470,7 +470,7 @@ export class RateLimiter {
     return {
       allowed: true,
       next: { at: current.at, value },
-      remaining: limit - value,
+      remaining: Math.max(0, limit - value),
       retryAfterMs: 0,
       resetAt,
       ttlMs: resetAt - now,
@@ -485,7 +485,8 @@ export class RateLimiter {
     let at = state?.at ?? now;
     let value = state?.value ?? 0;
     let previous = state?.previous ?? 0;
-    const elapsedWindows = Math.floor((now - at) / windowMs);
+    const elapsed = Math.max(0, now - at);
+    const elapsedWindows = Math.floor(elapsed / windowMs);
     if (elapsedWindows >= 2) {
       at += elapsedWindows * windowMs;
       previous = 0;
@@ -495,7 +496,7 @@ export class RateLimiter {
       previous = value;
       value = 0;
     }
-    const overlap = 1 - (now - at) / windowMs;
+    const overlap = 1 - Math.max(0, now - at) / windowMs;
     const used = previous * overlap + value;
     const resetAt = at + 2 * windowMs;
     if (used + cost > limit + EPSILON) {

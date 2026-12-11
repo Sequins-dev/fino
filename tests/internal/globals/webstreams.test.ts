@@ -2001,4 +2001,95 @@ describe('Web Streams release/cancel conformance edges', () => {
     await t.rejects(() => writer.close(), /flush failed/, 'close rejects with flush error');
     await t.rejects(() => reader.read(), /flush failed/, 'readable errors with flush error');
   });
+  it('pipeTo() releases settled write promises and cleans up errorWaiters under sustained backpressure', async (t) => {
+    const totalChunks = 500;
+    let produced = 0;
+    let received = 0;
+    const rs = new ReadableStream<number>({
+      pull(controller) {
+        if (produced >= totalChunks) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(produced++);
+      },
+    });
+    let wsController!: WritableStreamDefaultController;
+    const ws = new WritableStream<number>(
+      {
+        start(controller) {
+          wsController = controller;
+        },
+        async write(chunk) {
+          t.equal(chunk, received);
+          received++;
+          // Async microtask so highWaterMark: 1 triggers backpressure on every chunk.
+          await Promise.resolve();
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 1 }),
+    );
+
+    // Track Set add/delete balance to confirm settled writePromises are removed incrementally.
+    const origAdd = Set.prototype.add;
+    const origDelete = Set.prototype.delete;
+    let adds = 0;
+    let deletes = 0;
+    let maxInFlight = 0;
+    Set.prototype.add = function (this: Set<unknown>, v: unknown) {
+      adds++;
+      const res = origAdd.call(this, v);
+      if (this.size > maxInFlight) maxInFlight = this.size;
+      return res;
+    };
+    Set.prototype.delete = function (this: Set<unknown>, v: unknown) {
+      const removed = origDelete.call(this, v);
+      if (removed) deletes++;
+      return removed;
+    };
+    try {
+      await rs.pipeTo(ws, { preventClose: true });
+    } finally {
+      Set.prototype.add = origAdd;
+      Set.prototype.delete = origDelete;
+    }
+
+    t.equal(received, totalChunks, 'all chunks delivered under backpressure');
+    t.equal(adds, totalChunks, 'each write added to active write set');
+    t.equal(deletes, totalChunks, 'every settled write removed from active write set');
+    t.ok(maxInFlight <= 2, `active write set stayed bounded (max=${maxInFlight})`);
+
+    // Erroring destination after preventClose pipe finishes must not trigger stale waiters.
+    wsController.error(new Error('post-pipe error'));
+    const writer = ws.getWriter();
+    await t.rejects(() => writer.write(0), /post-pipe error/);
+    writer.releaseLock();
+  });
+  it('pipeTo() aborts cleanly while suspended on backpressure', async (t) => {
+    let releaseWrite!: () => void;
+    const writeBlocked = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+    const rs = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue('chunk-1');
+        controller.enqueue('chunk-2');
+      },
+    });
+    const ws = new WritableStream<string>(
+      {
+        async write() {
+          await writeBlocked;
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 1 }),
+    );
+    const ac = new AbortController();
+    const pipeP = rs.pipeTo(ws, { signal: ac.signal });
+    await Promise.resolve();
+    await Promise.resolve();
+    ac.abort(new Error('backpressure abort'));
+    releaseWrite();
+    await t.rejects(() => pipeP, /backpressure abort/);
+  });
 });
