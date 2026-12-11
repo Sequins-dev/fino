@@ -121,7 +121,15 @@ export const _cryptoSymbols = {
     parameters: ['pointer', 'i32', 'i32', 'buffer'],
     result: 'i32',
   },
+  EVP_CIPHER_CTX_set_flags: {
+    parameters: ['pointer', 'i32'],
+    result: 'void',
+  },
   EVP_aes_128_gcm: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_192_gcm: {
     parameters: [],
     result: 'pointer',
   },
@@ -133,7 +141,35 @@ export const _cryptoSymbols = {
     parameters: [],
     result: 'pointer',
   },
+  EVP_aes_192_cbc: {
+    parameters: [],
+    result: 'pointer',
+  },
   EVP_aes_256_cbc: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_128_ctr: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_192_ctr: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_256_ctr: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_128_wrap: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_192_wrap: {
+    parameters: [],
+    result: 'pointer',
+  },
+  EVP_aes_256_wrap: {
     parameters: [],
     result: 'pointer',
   },
@@ -379,6 +415,10 @@ export const _cryptoSymbols = {
   },
   EC_KEY_set_public_key: {
     parameters: ['pointer', 'pointer'],
+    result: 'i32',
+  },
+  EC_KEY_check_key: {
+    parameters: ['pointer'],
     result: 'i32',
   },
   EC_POINT_new: {

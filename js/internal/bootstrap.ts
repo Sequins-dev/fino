@@ -133,6 +133,8 @@ import {
   URLSearchParams,
   URLPattern,
   console,
+  Crypto,
+  SubtleCrypto,
   CryptoKey,
   crypto,
   cryptoAvailable,
@@ -280,8 +282,9 @@ const _globalBindings: Record<string, unknown> = {
   URLSearchParams,
   URLPattern,
   console,
+  Crypto,
+  SubtleCrypto,
   CryptoKey,
-  crypto,
   cryptoAvailable,
   fetch,
   Headers,
@@ -350,6 +353,20 @@ ObjectDefineProperty(globalThis, 'tlsAvailable', {
 });
 ObjectDefineProperty(globalThis, 'performance', {
   ...performanceGlobalDescriptor,
+  enumerable: true,
+  configurable: true,
+});
+const cryptoGlobalDescriptor = ObjectGetOwnPropertyDescriptor(
+  {
+    get crypto() {
+      if (this !== globalThis && this !== undefined) throw new TypeError('Illegal invocation');
+      return crypto;
+    },
+  },
+  'crypto',
+)!;
+ObjectDefineProperty(globalThis, 'crypto', {
+  ...cryptoGlobalDescriptor,
   enumerable: true,
   configurable: true,
 });

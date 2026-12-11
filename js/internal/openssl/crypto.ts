@@ -2,9 +2,9 @@
  * internal:openssl/crypto — OpenSSL `libcrypto` FFI bindings and owning `EvpKey`.
  *
  * Provides cryptographic primitives (random bytes, SHA digests, streaming
- * `IncrementalDigest`, HMAC, AES-GCM/AES-CBC ciphers, PBKDF2, HKDF, and
- * EC/RSA/Ed25519 key operations) backed by OpenSSL `libcrypto`. Importing this
- * module never loads `libssl`.
+ * `IncrementalDigest`, HMAC, AES-GCM/AES-CBC/AES-CTR/AES-KW ciphers, PBKDF2,
+ * HKDF, and EC/RSA/Ed25519/X25519 key operations) backed by OpenSSL
+ * `libcrypto`. Importing this module never loads `libssl`.
  *
  * Prefer the owning `EvpKey` class (which implements `[Symbol.dispose]()`) over
  * raw `EVP_PKEY*` pointers in new code. Legacy procedural `evpPkey*` / `ecdsa*`
@@ -66,7 +66,16 @@ export interface RsaKeyComponents {
 }
 
 type DigestAlgorithm = 'sha-1' | 'sha-256' | 'sha-384' | 'sha-512';
-type CipherAlgorithm = 'aes-128-gcm' | 'aes-256-gcm' | 'aes-128-cbc' | 'aes-256-cbc';
+type CipherAlgorithm =
+  | 'aes-128-gcm'
+  | 'aes-192-gcm'
+  | 'aes-256-gcm'
+  | 'aes-128-cbc'
+  | 'aes-192-cbc'
+  | 'aes-256-cbc'
+  | 'aes-128-ctr'
+  | 'aes-192-ctr'
+  | 'aes-256-ctr';
 
 // ---------------------------------------------------------------------------
 // Digest size table — avoids EVP_MD_size / EVP_MD_get_size API differences
@@ -109,9 +118,14 @@ function _getMd(algorithm: DigestAlgorithm): object {
 function _normalizeCipherAlgorithm(algorithm: string): CipherAlgorithm {
   switch (algorithm) {
     case 'aes-128-gcm':
+    case 'aes-192-gcm':
     case 'aes-256-gcm':
     case 'aes-128-cbc':
+    case 'aes-192-cbc':
     case 'aes-256-cbc':
+    case 'aes-128-ctr':
+    case 'aes-192-ctr':
+    case 'aes-256-ctr':
       return algorithm;
     default:
       throw new Error('Unsupported cipher: ' + algorithm);
@@ -281,18 +295,29 @@ export function hmac(
 const _GCM_SET_IVLEN = 9;
 const _GCM_GET_TAG = 16;
 const _GCM_SET_TAG = 17;
+const _EVP_CIPHER_CTX_FLAG_WRAP_ALLOW = 1;
 
 function _cipherForAlgorithm(algorithm: CipherAlgorithm): object {
   const lib = requireCrypto();
   switch (algorithm) {
     case 'aes-128-gcm':
       return lib.symbols.EVP_aes_128_gcm();
+    case 'aes-192-gcm':
+      return lib.symbols.EVP_aes_192_gcm();
     case 'aes-256-gcm':
       return lib.symbols.EVP_aes_256_gcm();
     case 'aes-128-cbc':
       return lib.symbols.EVP_aes_128_cbc();
+    case 'aes-192-cbc':
+      return lib.symbols.EVP_aes_192_cbc();
     case 'aes-256-cbc':
       return lib.symbols.EVP_aes_256_cbc();
+    case 'aes-128-ctr':
+      return lib.symbols.EVP_aes_128_ctr();
+    case 'aes-192-ctr':
+      return lib.symbols.EVP_aes_192_ctr();
+    case 'aes-256-ctr':
+      return lib.symbols.EVP_aes_256_ctr();
     default:
       throw new Error('Unsupported cipher: ' + algorithm);
   }
@@ -300,6 +325,10 @@ function _cipherForAlgorithm(algorithm: CipherAlgorithm): object {
 
 function _isGCM(algorithm: string): boolean {
   return algorithm.endsWith('-gcm');
+}
+
+function _isCTR(algorithm: string): boolean {
+  return algorithm.endsWith('-ctr');
 }
 
 function _encryptGCM(
@@ -470,10 +499,131 @@ function _decryptCBC(
   }
 }
 
+function _cryptCTR(cipher: object, key: Uint8Array, iv: Uint8Array, input: Uint8Array): Uint8Array {
+  if (input.byteLength === 0) return new Uint8Array(0);
+  const lib = requireCrypto();
+  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
+  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  try {
+    const outlenBuf = new ArrayBuffer(4);
+    let rc = lib.symbols.EVP_EncryptInit_ex(ctx, cipher, null, key, iv);
+    if (rc !== 1) throw new Error('EVP_EncryptInit_ex(CTR) failed: ' + getErrorString());
+    const updateBuf = new ArrayBuffer(input.byteLength + 16);
+    rc = lib.symbols.EVP_EncryptUpdate(ctx, updateBuf, outlenBuf, input, input.byteLength);
+    if (rc !== 1) throw new Error('EVP_EncryptUpdate(CTR) failed: ' + getErrorString());
+    const updateLen = new DataView(outlenBuf).getInt32(0, true);
+    const finalBuf = new ArrayBuffer(32);
+    const finalLenBuf = new ArrayBuffer(4);
+    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    if (rc !== 1) throw new Error('EVP_EncryptFinal_ex(CTR) failed: ' + getErrorString());
+    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const out = new Uint8Array(updateLen + finalLen);
+    out.set(new Uint8Array(updateBuf, 0, updateLen));
+    if (finalLen > 0) out.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    return out;
+  } finally {
+    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+  }
+}
+
+function _aesWrapCipher(keyBytes: number): object {
+  const lib = requireCrypto();
+  if (keyBytes === 16) return lib.symbols.EVP_aes_128_wrap();
+  if (keyBytes === 24) return lib.symbols.EVP_aes_192_wrap();
+  if (keyBytes === 32) return lib.symbols.EVP_aes_256_wrap();
+  throw new Error(`Invalid AES-KW key length: expected 16, 24, or 32 bytes, got ${keyBytes}`);
+}
+
+/**
+ * Wrap key material using RFC 3394 AES Key Wrap (`EVP_aes_{128,192,256}_wrap`)
+ * with the default RFC 3394 IV (`0xA6A6A6A6A6A6A6A6`).
+ *
+ * @internal
+ */
+export function aesKwWrap(key: Uint8Array, plaintext: Uint8Array): Uint8Array {
+  if (plaintext.byteLength < 16 || plaintext.byteLength % 8 !== 0) {
+    throw new Error(
+      `AES-KW plaintext length must be a multiple of 8 bytes and at least 16 bytes (got ${plaintext.byteLength})`,
+    );
+  }
+  const cipher = _aesWrapCipher(key.byteLength);
+  const lib = requireCrypto();
+  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
+  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  try {
+    lib.symbols.EVP_CIPHER_CTX_set_flags(ctx, _EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
+    const outlenBuf = new ArrayBuffer(4);
+    let rc = lib.symbols.EVP_EncryptInit_ex(ctx, cipher, null, key, null);
+    if (rc !== 1) throw new Error('EVP_EncryptInit_ex(AES-KW) failed: ' + getErrorString());
+    const updateBuf = new ArrayBuffer(plaintext.byteLength + 16);
+    rc = lib.symbols.EVP_EncryptUpdate(ctx, updateBuf, outlenBuf, plaintext, plaintext.byteLength);
+    if (rc !== 1) throw new Error('EVP_EncryptUpdate(AES-KW) failed: ' + getErrorString());
+    const updateLen = new DataView(outlenBuf).getInt32(0, true);
+    const finalBuf = new ArrayBuffer(16);
+    const finalLenBuf = new ArrayBuffer(4);
+    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    if (rc !== 1) throw new Error('EVP_EncryptFinal_ex(AES-KW) failed: ' + getErrorString());
+    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const out = new Uint8Array(updateLen + finalLen);
+    out.set(new Uint8Array(updateBuf, 0, updateLen));
+    if (finalLen > 0) out.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    return out;
+  } finally {
+    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+  }
+}
+
+/**
+ * Unwrap key material using RFC 3394 AES Key Wrap (`EVP_aes_{128,192,256}_wrap`)
+ * with the default RFC 3394 IV (`0xA6A6A6A6A6A6A6A6`).
+ *
+ * @internal
+ */
+export function aesKwUnwrap(key: Uint8Array, wrapped: Uint8Array): Uint8Array {
+  if (wrapped.byteLength < 24 || wrapped.byteLength % 8 !== 0) {
+    throw new Error(
+      `AES-KW wrapped key length must be a multiple of 8 bytes and at least 24 bytes (got ${wrapped.byteLength})`,
+    );
+  }
+  const cipher = _aesWrapCipher(key.byteLength);
+  const lib = requireCrypto();
+  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
+  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  try {
+    lib.symbols.EVP_CIPHER_CTX_set_flags(ctx, _EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
+    const outlenBuf = new ArrayBuffer(4);
+    let rc = lib.symbols.EVP_DecryptInit_ex(ctx, cipher, null, key, null);
+    if (rc !== 1) throw new Error('EVP_DecryptInit_ex(AES-KW) failed: ' + getErrorString());
+    const updateBuf = new ArrayBuffer(wrapped.byteLength);
+    rc = lib.symbols.EVP_DecryptUpdate(ctx, updateBuf, outlenBuf, wrapped, wrapped.byteLength);
+    if (rc !== 1) {
+      getErrorString();
+      throw new Error('AES-KW unwrap failed (integrity check failed)');
+    }
+    const updateLen = new DataView(outlenBuf).getInt32(0, true);
+    const finalBuf = new ArrayBuffer(16);
+    const finalLenBuf = new ArrayBuffer(4);
+    rc = lib.symbols.EVP_DecryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    if (rc !== 1) {
+      getErrorString();
+      throw new Error('AES-KW unwrap failed (integrity check failed)');
+    }
+    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const out = new Uint8Array(updateLen + finalLen);
+    out.set(new Uint8Array(updateBuf, 0, updateLen));
+    if (finalLen > 0) out.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    return out;
+  } finally {
+    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+  }
+}
+
 const _VALID_GCM_TAG_BYTES = new Set([4, 8, 12, 13, 14, 15, 16]);
 
 function _expectedKeyBytes(algorithm: CipherAlgorithm): number {
-  return algorithm.startsWith('aes-128-') ? 16 : 32;
+  if (algorithm.startsWith('aes-128-')) return 16;
+  if (algorithm.startsWith('aes-192-')) return 24;
+  return 32;
 }
 
 function _validateCipherParams(algorithm: CipherAlgorithm, key: Uint8Array, iv: Uint8Array): void {
@@ -493,7 +643,7 @@ function _validateCipherParams(algorithm: CipherAlgorithm, key: Uint8Array, iv: 
 }
 
 /**
- * Encrypt bytes with `aes-128-gcm`, `aes-256-gcm`, `aes-128-cbc`, or `aes-256-cbc`.
+ * Encrypt bytes with AES-GCM, AES-CBC, or AES-CTR (128, 192, or 256 bit).
  *
  * @internal
  */
@@ -508,11 +658,12 @@ export function cipherEncrypt(
   _validateCipherParams(normalized, key, iv);
   const cipher = _cipherForAlgorithm(normalized);
   if (_isGCM(normalized)) return _encryptGCM(cipher, key, iv, plaintext, aad ?? null);
+  if (_isCTR(normalized)) return { ciphertext: _cryptCTR(cipher, key, iv, plaintext), tag: null };
   return _encryptCBC(cipher, key, iv, plaintext);
 }
 
 /**
- * Decrypt bytes with `aes-128-gcm`, `aes-256-gcm`, `aes-128-cbc`, or `aes-256-cbc`.
+ * Decrypt bytes with AES-GCM, AES-CBC, or AES-CTR (128, 192, or 256 bit).
  *
  * @internal
  */
@@ -537,6 +688,7 @@ export function cipherDecrypt(
     return _decryptGCM(cipher, key, iv, ciphertext, tag, aad ?? null);
   }
   const cipher = _cipherForAlgorithm(normalized);
+  if (_isCTR(normalized)) return _cryptCTR(cipher, key, iv, ciphertext);
   return _decryptCBC(cipher, key, iv, ciphertext);
 }
 
@@ -685,6 +837,16 @@ function _ed25519Type(): number {
   return nid;
 }
 
+let _x25519Nid: number | undefined;
+function _x25519Type(): number {
+  if (_x25519Nid !== undefined) return _x25519Nid;
+  const lib = requireCrypto();
+  const nid = lib.symbols.OBJ_txt2nid(cstr('X25519'));
+  if (nid === 0) throw new Error('OBJ_txt2nid: X25519 not recognised');
+  _x25519Nid = nid;
+  return nid;
+}
+
 function _readSizeT(buf: Uint8Array): number {
   return Number(new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getBigUint64(0, true));
 }
@@ -767,6 +929,21 @@ export class EvpKey implements Disposable {
   /** Import a 32-byte raw Ed25519 private seed. */
   static importRawPrivateEd25519(seed: Uint8Array): EvpKey {
     return new EvpKey(evpPkeyImportRawPrivateEd25519(seed));
+  }
+
+  /** Generate an X25519 key pair. */
+  static generateX25519(): EvpKey {
+    return new EvpKey(evpPkeyGenerateX25519());
+  }
+
+  /** Import a 32-byte raw X25519 public key. */
+  static importRawPublicX25519(publicKey: Uint8Array): EvpKey {
+    return new EvpKey(evpPkeyImportRawPublicX25519(publicKey));
+  }
+
+  /** Import a 32-byte raw X25519 private key. */
+  static importRawPrivateX25519(seed: Uint8Array): EvpKey {
+    return new EvpKey(evpPkeyImportRawPrivateX25519(seed));
   }
 
   /** Import a public key from DER SubjectPublicKeyInfo (`d2i_PUBKEY`). */
@@ -852,8 +1029,8 @@ export class EvpKey implements Disposable {
   }
 
   /** Verify an RSA-PSS signature over message bytes. */
-  rsaPssVerify(hashAlg: string, sig: Uint8Array, data: Uint8Array): boolean {
-    return rsaPssVerify(this.handle, hashAlg, sig, data);
+  rsaPssVerify(hashAlg: string, sig: Uint8Array, data: Uint8Array, saltLength?: number): boolean {
+    return rsaPssVerify(this.handle, hashAlg, sig, data, saltLength);
   }
 
   /** Encrypt plaintext with RSA-OAEP. */
@@ -896,6 +1073,16 @@ export class EvpKey implements Disposable {
     return evpPkeyExportRawPrivateEd25519(this.handle);
   }
 
+  /** Export the 32-byte raw X25519 public key. */
+  exportRawPublicX25519(): Uint8Array {
+    return evpPkeyExportRawPublicX25519(this.handle);
+  }
+
+  /** Export the 32-byte raw X25519 private key. */
+  exportRawPrivateX25519(): Uint8Array {
+    return evpPkeyExportRawPrivateX25519(this.handle);
+  }
+
   /** Extract public EC coordinates `(x, y)` for `namedCurve`. */
   ecPublicKeyCoords(namedCurve: string): { x: Uint8Array; y: Uint8Array } {
     return ecPublicKeyCoords(this.handle, namedCurve);
@@ -910,6 +1097,12 @@ export class EvpKey implements Disposable {
   deriveEcdh(peer: EvpKey | object): Uint8Array {
     const peerHandle = peer instanceof EvpKey ? peer.handle : peer;
     return evpPkeyDeriveEcdh(this.handle, peerHandle);
+  }
+
+  /** Derive an X25519 shared secret with a peer public key, rejecting all-zero secrets. */
+  deriveX25519(peer: EvpKey | object): Uint8Array {
+    const peerHandle = peer instanceof EvpKey ? peer.handle : peer;
+    return evpPkeyDeriveX25519(this.handle, peerHandle);
   }
 
   /** Release the underlying `EVP_PKEY*`; safe to call more than once. */
@@ -949,6 +1142,7 @@ export function evpPkeyGenerateEc(namedCurve: string): object {
     lib.symbols.EC_KEY_free(ecKey);
     throw new Error('EVP_PKEY_set1_EC_KEY failed: ' + getErrorString());
   }
+  lib.symbols.EC_KEY_free(ecKey);
   return pkey;
 }
 
@@ -1040,6 +1234,76 @@ export function evpPkeyExportRawPrivateEd25519(pkey: object): Uint8Array {
   new DataView(outLenBuf.buffer).setBigUint64(0, BigInt(len), true);
   if (lib.symbols.EVP_PKEY_get_raw_private_key(pkey, out, outLenBuf) !== 1) {
     throw new Error('EVP_PKEY_get_raw_private_key failed: ' + getErrorString());
+  }
+  return out;
+}
+
+/** Generate an X25519 key pair. @internal */
+export function evpPkeyGenerateX25519(): object {
+  const seed = new Uint8Array(32);
+  randBytes(seed.buffer as ArrayBuffer, seed.byteLength);
+  return evpPkeyImportRawPrivateX25519(seed);
+}
+
+/** Import a 32-byte raw X25519 public key into an owning `EVP_PKEY*`. @internal */
+export function evpPkeyImportRawPublicX25519(publicKey: Uint8Array): object {
+  if (publicKey.byteLength !== 32)
+    throw new Error(`X25519 public key must be 32 bytes (got ${publicKey.byteLength})`);
+  const lib = requireCrypto();
+  const pkey = lib.symbols.EVP_PKEY_new_raw_public_key(
+    _x25519Type(),
+    null,
+    publicKey,
+    publicKey.byteLength,
+  );
+  if (pkey === null)
+    throw new Error('EVP_PKEY_new_raw_public_key(X25519) failed: ' + getErrorString());
+  return pkey;
+}
+
+/** Import a 32-byte raw X25519 private key into an owning `EVP_PKEY*`. @internal */
+export function evpPkeyImportRawPrivateX25519(seed: Uint8Array): object {
+  if (seed.byteLength !== 32)
+    throw new Error(`X25519 private key must be 32 bytes (got ${seed.byteLength})`);
+  const lib = requireCrypto();
+  const pkey = lib.symbols.EVP_PKEY_new_raw_private_key(_x25519Type(), null, seed, seed.byteLength);
+  if (pkey === null)
+    throw new Error('EVP_PKEY_new_raw_private_key(X25519) failed: ' + getErrorString());
+  return pkey;
+}
+
+/** Export the 32-byte raw X25519 public key from an `EVP_PKEY`. @internal */
+export function evpPkeyExportRawPublicX25519(pkey: object): Uint8Array {
+  const lib = requireCrypto();
+  const lenBuf = new Uint8Array(8);
+  if (lib.symbols.EVP_PKEY_get_raw_public_key(pkey, null, lenBuf) !== 1) {
+    throw new Error('EVP_PKEY_get_raw_public_key(X25519) length failed: ' + getErrorString());
+  }
+  const len = _readSizeT(lenBuf);
+  if (len !== 32) throw new Error(`X25519 public key export returned ${len} bytes`);
+  const out = new Uint8Array(len);
+  const outLenBuf = new Uint8Array(8);
+  new DataView(outLenBuf.buffer).setBigUint64(0, BigInt(len), true);
+  if (lib.symbols.EVP_PKEY_get_raw_public_key(pkey, out, outLenBuf) !== 1) {
+    throw new Error('EVP_PKEY_get_raw_public_key(X25519) failed: ' + getErrorString());
+  }
+  return out;
+}
+
+/** Export the 32-byte raw X25519 private key from an `EVP_PKEY`. @internal */
+export function evpPkeyExportRawPrivateX25519(pkey: object): Uint8Array {
+  const lib = requireCrypto();
+  const lenBuf = new Uint8Array(8);
+  if (lib.symbols.EVP_PKEY_get_raw_private_key(pkey, null, lenBuf) !== 1) {
+    throw new Error('EVP_PKEY_get_raw_private_key(X25519) length failed: ' + getErrorString());
+  }
+  const len = _readSizeT(lenBuf);
+  if (len !== 32) throw new Error(`X25519 private key export returned ${len} bytes`);
+  const out = new Uint8Array(len);
+  const outLenBuf = new Uint8Array(8);
+  new DataView(outLenBuf.buffer).setBigUint64(0, BigInt(len), true);
+  if (lib.symbols.EVP_PKEY_get_raw_private_key(pkey, out, outLenBuf) !== 1) {
+    throw new Error('EVP_PKEY_get_raw_private_key(X25519) failed: ' + getErrorString());
   }
   return out;
 }
@@ -1194,10 +1458,33 @@ export function evpPkeyImportSpki(der: Uint8Array): {
     lib.symbols.EC_KEY_free(ecKey);
     throw new Error('EVP_PKEY_set1_EC_KEY failed: ' + getErrorString());
   }
+  lib.symbols.EC_KEY_free(ecKey);
   return {
     pkey,
     namedCurve,
   };
+}
+
+/** Export an EC public key as an uncompressed SEC1 point (`0x04 || x || y`). @internal */
+export function evpPkeyExportRawEc(pkey: object, namedCurve: string): Uint8Array {
+  const info = _CURVE_INFO[namedCurve];
+  if (!info) throw new Error(`Unsupported EC curve: ${namedCurve}`);
+  return evpPkeyExportSpki(pkey, namedCurve).slice(info.prefix.length);
+}
+
+/** Import an EC public key from an uncompressed SEC1 point (`0x04 || x || y`). @internal */
+export function evpPkeyImportRawEc(namedCurve: string, raw: Uint8Array): object {
+  const info = _CURVE_INFO[namedCurve];
+  if (!info) throw new Error(`Unsupported EC curve: ${namedCurve}`);
+  if (raw.byteLength !== info.pointSize || raw[0] !== 4) {
+    throw new Error(
+      `Invalid raw EC public key for ${namedCurve}: expected ${info.pointSize} bytes starting with 0x04`,
+    );
+  }
+  const spki = new Uint8Array(info.spkiSize);
+  spki.set(info.prefix);
+  spki.set(raw, info.prefix.length);
+  return evpPkeyImportSpki(spki).pkey;
 }
 
 /** Sign a precomputed digest with ECDSA. @internal */
@@ -1253,6 +1540,7 @@ export function evpPkeyGenerateRsa(modulusBits: number, publicExponent: number):
     lib.symbols.RSA_free(rsa);
     throw new Error('EVP_PKEY_set1_RSA failed: ' + getErrorString());
   }
+  lib.symbols.RSA_free(rsa);
   return pkey;
 }
 
@@ -1396,6 +1684,7 @@ export function rsaPssVerify(
   hashAlg: string,
   sig: Uint8Array,
   data: Uint8Array,
+  saltLength?: number,
 ): boolean {
   const lib = requireCrypto();
   const norm = _normalizeDigestAlgorithm(hashAlg);
@@ -1410,10 +1699,13 @@ export function rsaPssVerify(
     if (lib.symbols.EVP_PKEY_CTX_set_signature_md(ctx, _getMd(norm)) <= 0) {
       throw new Error('set_signature_md failed: ' + getErrorString());
     }
-    if (lib.symbols.EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, RSA_PSS_SALTLEN_AUTO) <= 0) {
-      throw new Error('set_rsa_pss_saltlen failed: ' + getErrorString());
+    const sl = saltLength === undefined ? RSA_PSS_SALTLEN_AUTO : saltLength;
+    if (lib.symbols.EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, sl) <= 0) {
+      getErrorString();
+      return false;
     }
     const rc = lib.symbols.EVP_PKEY_verify(ctx, sig, sig.length, hash, hash.length);
+    if (rc !== 1) getErrorString();
     return rc === 1;
   } finally {
     lib.symbols.EVP_PKEY_CTX_free(ctx);
@@ -1518,6 +1810,7 @@ export function rsaImportComponents(components: RsaKeyComponents): object {
     lib.symbols.RSA_free(rsa);
     throw new Error('EVP_PKEY_set1_RSA failed: ' + getErrorString());
   }
+  lib.symbols.RSA_free(rsa);
   return pkey;
 }
 
@@ -1592,6 +1885,10 @@ export function evpPkeyImportEcJwk(
     }
     lib.symbols.BN_free(dBn);
   }
+  if (lib.symbols.EC_KEY_check_key(ecKey) !== 1) {
+    lib.symbols.EC_KEY_free(ecKey);
+    throw new Error('EC_KEY_check_key failed: ' + getErrorString());
+  }
   const pkey = lib.symbols.EVP_PKEY_new();
   if (pkey === null) {
     lib.symbols.EC_KEY_free(ecKey);
@@ -1602,6 +1899,7 @@ export function evpPkeyImportEcJwk(
     lib.symbols.EC_KEY_free(ecKey);
     throw new Error('EVP_PKEY_set1_EC_KEY failed: ' + getErrorString());
   }
+  lib.symbols.EC_KEY_free(ecKey);
   return pkey;
 }
 
@@ -1667,6 +1965,20 @@ export function evpPkeyDeriveEcdh(privateKey: object, publicKey: object): Uint8A
   } finally {
     lib.symbols.EVP_PKEY_CTX_free(ctx);
   }
+}
+
+/** Derive an X25519 shared secret, rejecting all-zero outputs per RFC 7748 §6.1. @internal */
+export function evpPkeyDeriveX25519(privateKey: object, publicKey: object): Uint8Array {
+  const secret = evpPkeyDeriveEcdh(privateKey, publicKey);
+  if (secret.byteLength !== 32) {
+    throw new Error(`X25519 shared secret must be 32 bytes (got ${secret.byteLength})`);
+  }
+  let acc = 0;
+  for (let i = 0; i < secret.byteLength; i++) acc |= secret[i]!;
+  if (acc === 0) {
+    throw new Error('X25519 derived all-zero shared secret');
+  }
+  return secret;
 }
 
 /** Extract the private EC scalar as fixed-width bytes. @internal */

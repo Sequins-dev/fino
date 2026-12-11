@@ -115,7 +115,7 @@ export { default as console } from './console.ts';
  * Web Crypto backed by OpenSSL, plus the fino-specific `cryptoAvailable` flag
  * reporting whether the libcrypto backend loaded.
  */
-export { CryptoKey, crypto, cryptoAvailable } from './crypto.ts';
+export { Crypto, SubtleCrypto, CryptoKey, crypto, cryptoAvailable } from './crypto.ts';
 /**
  * The `fetch` HTTP client entry point (WHATWG Fetch).
  */
