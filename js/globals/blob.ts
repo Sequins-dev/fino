@@ -351,7 +351,14 @@ export class Blob {
     if (e < 0) e = Math.max(size + e, 0);
     else e = Math.min(e, size);
     const len = Math.max(e - s, 0);
-    const sliced = this.#bytes.slice(s, s + len);
+    // Zero-copy subarray when the slice covers at least 25% of the backing
+    // buffer; copy tiny slices so they do not pin large ArrayBuffers.
+    const sliced =
+      len === 0
+        ? new Uint8Array(0)
+        : len * 4 >= this.#bytes.buffer.byteLength
+          ? this.#bytes.subarray(s, s + len)
+          : this.#bytes.slice(s, s + len);
     const rawType = contentType !== undefined ? String(contentType).toLowerCase() : '';
     // Per spec: if contentType contains chars outside 0x20–0x7E, use empty string
     const type = /[^\x20-\x7E]/.test(rawType) ? '' : rawType;

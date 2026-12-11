@@ -68,6 +68,15 @@ export interface FdReaderIo {
   };
   errno?(): number;
 }
+/** Optional behavior hints for {@link FdReader}. @internal */
+export interface FdReaderOptions {
+  /**
+   * When provided, skips constructor `fcntl(F_GETFL)` and `fstat(2)` probes.
+   * Set to `true` for descriptors already known to be non-blocking sockets or
+   * regular files so `doPullInto` attempts `read(2)` before arming readiness.
+   */
+  readBeforeReady?: boolean;
+}
 export class FdReader extends BufferedBytesReader {
   #fd: number;
   #io: FdReaderIo;
@@ -112,26 +121,39 @@ export class FdReader extends BufferedBytesReader {
    * @param io Byte transfer for `fd`; defaults to the `internal:io/stream` family.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>, io: FdReaderIo = lib) {
-    super(async () => {
+  constructor(
+    fd: number,
+    onClose: () => void | Promise<void>,
+    ioOrOptions?: FdReaderIo | FdReaderOptions,
+    options?: FdReaderOptions,
+  ) {
+    super(() => {
       // Withdraw only this reader's own wait: it ends the parked read with
       // end of stream, and leaves any other waiter on the descriptor alone.
       // Being this waiter's own, it is safe even after the owner closed the
       // descriptor and the number went to another socket.
       this.#pending?.withdraw();
-      await onClose();
+      return onClose();
     });
+    const io: FdReaderIo =
+      ioOrOptions !== undefined && 'symbols' in ioOrOptions ? ioOrOptions : lib;
+    const opts: FdReaderOptions | undefined =
+      ioOrOptions !== undefined && !('symbols' in ioOrOptions) ? ioOrOptions : options;
     this.#fd = fd;
     this.#io = io;
-    const flags = io.symbols.fcntl ? Number(io.symbols.fcntl(fd, F_GETFL, 0)) : -1;
-    this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
-    if (io.symbols.fstat) {
-      const statBuf = new ArrayBuffer(256);
-      if (Number(io.symbols.fstat(fd, statBuf)) === 0) {
-        const stat = Stat.parse(statBuf);
-        // A vnode's kqueue read filter need not fire at EOF. File type is stable
-        // for this borrowed descriptor; size and offset are not readiness gates.
-        this.#readBeforeReady ||= stat.isFile() || stat.isDirectory();
+    if (opts?.readBeforeReady !== undefined) {
+      this.#readBeforeReady = opts.readBeforeReady;
+    } else {
+      const flags = io.symbols.fcntl ? Number(io.symbols.fcntl(fd, F_GETFL, 0)) : -1;
+      this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
+      if (io.symbols.fstat) {
+        const statBuf = new ArrayBuffer(256);
+        if (Number(io.symbols.fstat(fd, statBuf)) === 0) {
+          const stat = Stat.parse(statBuf);
+          // A vnode's kqueue read filter need not fire at EOF. File type is stable
+          // for this borrowed descriptor; size and offset are not readiness gates.
+          this.#readBeforeReady ||= stat.isFile() || stat.isDirectory();
+        }
       }
     }
   }
@@ -156,52 +178,27 @@ export class FdReader extends BufferedBytesReader {
   get fd(): number {
     return this.#fd;
   }
-  /**
-   * Wait for readability: the available byte estimate, or null once this
-   * reader's close or the descriptor's owner withdrew the wait. An abort
-   * withdraws only this wait and rejects with the signal's reason.
-   */
-  async #waitReadable(signal?: AbortSignal | null): Promise<number | null> {
-    const watch = loop.readableOrAbort(this.#fd, signal ?? undefined);
-    this.#pending = watch;
-    try {
-      return await watch;
-    } catch (error) {
-      if (error instanceof loop.ReadinessWithdrawnError) return null;
-      throw error;
-    } finally {
-      if (this.#pending === watch) this.#pending = null;
-    }
-  }
-  /**
-   * Pull one descriptor chunk for the buffered reader.
-   *
-   * The method waits for readability when needed, fills the supplied storage,
-   * returns a done result on EOF or after close, rejects an actively aborted
-   * wait with the signal reason, and treats non-EAGAIN read failures as EOF.
-   *
-   * ```js
-   * import { FdReader } from 'fino:stream';
-   * const reader = new FdReader(0, () => {});
-   * console.log(typeof reader.read);
-   * ```
-   *
-   * @returns A written-byte-count result, or a done result on EOF/close.
-   * @internal
-   */
   protected async doPullInto(
     buffer: Uint8Array,
     options?: BytesReadOptions,
   ): Promise<ReadResult<number>> {
-    options?.signal?.throwIfAborted();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     while (true) {
       if (this.closed) return READ_DONE;
-      options?.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       if (this.#fd < 0) throw new Error('read failed');
       if (!this.#readBeforeReady && this.#avail <= 0) {
-        const available = await this.#waitReadable(options?.signal);
-        if (available === null) return READ_DONE;
-        this.#avail = available;
+        const watch = loop.readableOrAbort(this.#fd, signal ?? undefined);
+        this.#pending = watch;
+        try {
+          this.#avail = await watch;
+        } catch (error) {
+          if (error instanceof loop.ReadinessWithdrawnError) return READ_DONE;
+          throw error;
+        } finally {
+          if (this.#pending === watch) this.#pending = null;
+        }
       }
       let n: number;
       let err = 0;
@@ -217,9 +214,16 @@ export class FdReader extends BufferedBytesReader {
       }
       if (n === 0) return READ_DONE;
       if (err !== EAGAIN) return READ_DONE;
-      const available = await this.#waitReadable(options?.signal);
-      if (available === null) return READ_DONE;
-      this.#avail = available;
+      const watch = loop.readableOrAbort(this.#fd, signal ?? undefined);
+      this.#pending = watch;
+      try {
+        this.#avail = await watch;
+      } catch (error) {
+        if (error instanceof loop.ReadinessWithdrawnError) return READ_DONE;
+        throw error;
+      } finally {
+        if (this.#pending === watch) this.#pending = null;
+      }
     }
   }
 }
@@ -438,7 +442,7 @@ export class FdWriter extends BufferedBytesWriter {
    * @internal
    */
   writev(vecs: Uint8Array[], count: number = vecs.length): Promise<void> {
-    if (count === 0) return queueWriterOperation(this, async () => {});
+    if (count === 0) return queueWriterOperation(this, () => undefined);
     if (count > MAX_IOV)
       return Promise.reject(new Error(`writev: too many vectors (max ${MAX_IOV})`));
     let totalLen = 0;

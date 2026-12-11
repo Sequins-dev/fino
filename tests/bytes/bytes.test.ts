@@ -2,6 +2,7 @@ import { describe, it } from 'fino:test/test';
 import {
   asByteView,
   collectBytes,
+  compareBytes,
   concatBytes,
   copyArrayBuffer,
   copyBytes,
@@ -493,5 +494,65 @@ describe('fino:bytes primitives', () => {
     t.deepEqual(await collectBytes(source()), new Uint8Array([1]));
     await t.rejects(() => collectBytes(source(), { expectedBytes: 2 }), /expected 2/);
     t.equal(returns, 0, 'success and expected-length underflow both follow natural EOF');
+  });
+
+  it('compares aligned, co-aligned, and unaligned byte spans consistently', (t) => {
+    const rawA = new Uint8Array(80);
+    const rawB = new Uint8Array(80);
+    for (let i = 0; i < 80; i++) {
+      rawA[i] = (i * 37 + 13) & 0xff;
+      rawB[i] = rawA[i]!;
+    }
+
+    const cases: Array<[number, number, number]> = [
+      [0, 0, 64], // 4-byte aligned, exact word multiple
+      [0, 0, 67], // 4-byte aligned with 3-byte tail
+      [1, 5, 63], // co-aligned non-zero offset (mod 4 === 1)
+      [2, 6, 33], // co-aligned non-zero offset (mod 4 === 2)
+      [1, 2, 64], // relatively unaligned
+      [3, 0, 17], // relatively unaligned with tail
+    ];
+
+    for (const [offA, offB, len] of cases) {
+      const a = rawA.subarray(offA, offA + len);
+      const b = new Uint8Array(offB + len);
+      b.set(a, offB);
+      const bv = b.subarray(offB, offB + len);
+
+      t.equal(equalBytes(a, bv), true, `equal (${offA},${offB},${len})`);
+      t.equal(timingSafeEqualBytes(a, bv), true, `timingSafe equal (${offA},${offB},${len})`);
+      t.equal(compareBytes(a, bv), 0, `compare equal (${offA},${offB},${len})`);
+
+      // Differ at first byte, middle word, and final tail byte.
+      for (const pos of [0, 1, 7, 16, len - 1]) {
+        const mod = b.slice();
+        mod[offB + pos] = (mod[offB + pos]! + 1) & 0xff;
+        const mv = mod.subarray(offB, offB + len);
+        t.equal(equalBytes(a, mv), false, `equal diff at ${pos}`);
+        t.equal(timingSafeEqualBytes(a, mv), false, `timingSafe diff at ${pos}`);
+        t.equal(
+          Math.sign(compareBytes(a, mv)),
+          Math.sign(a[pos]! - mv[pos]!),
+          `compare diff at ${pos}`,
+        );
+      }
+    }
+
+    // Endianness check inside a 32-bit word: byte 16 differs by +1 vs byte 17 by -1.
+    const x = new Uint8Array(32);
+    const y = new Uint8Array(32);
+    x[16] = 0x01;
+    x[17] = 0x00;
+    y[16] = 0x00;
+    y[17] = 0xff;
+    t.ok(
+      compareBytes(x, y) > 0,
+      'compareBytes orders by first differing byte, not little-endian u32',
+    );
+    t.ok(compareBytes(y, x) < 0);
+
+    // Unequal lengths with zero-padded longer tail must still return false in timingSafeEqualBytes.
+    t.equal(timingSafeEqualBytes(new Uint8Array(32), new Uint8Array(36)), false);
+    t.equal(timingSafeEqualBytes(new Uint8Array(36), new Uint8Array(32)), false);
   });
 });

@@ -362,8 +362,24 @@ export async function collectBytes(
 export function equalBytes(left: ByteSource, right: ByteSource): boolean {
   const a = asByteView(left);
   const b = asByteView(right);
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
+  const length = a.byteLength;
+  if (length !== b.byteLength) return false;
+  if (length === 0 || (a.buffer === b.buffer && a.byteOffset === b.byteOffset)) return true;
+  let i = 0;
+  if (length >= 16 && (a.byteOffset & 3) === (b.byteOffset & 3)) {
+    const prefix = (4 - (a.byteOffset & 3)) & 3;
+    for (; i < prefix; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    const words = (length - prefix) >>> 2;
+    const a32 = new Uint32Array(a.buffer, a.byteOffset + prefix, words);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset + prefix, words);
+    for (let w = 0; w < words; w++) {
+      if (a32[w] !== b32[w]) return false;
+    }
+    i = prefix + (words << 2);
+  }
+  for (; i < length; i++) {
     if (a[i] !== b[i]) return false;
   }
   return true;
@@ -381,10 +397,31 @@ export function equalBytes(left: ByteSource, right: ByteSource): boolean {
 export function timingSafeEqualBytes(left: ByteSource, right: ByteSource): boolean {
   const a = asByteView(left);
   const b = asByteView(right);
-  const length = Math.max(a.byteLength, b.byteLength);
-  let different = a.byteLength === b.byteLength ? 0 : 1;
-  for (let i = 0; i < length; i++) {
-    different |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  const aLen = a.byteLength;
+  const bLen = b.byteLength;
+  let different = aLen === bLen ? 0 : 1;
+  const common = aLen < bLen ? aLen : bLen;
+  let i = 0;
+  if (common >= 16 && (a.byteOffset & 3) === (b.byteOffset & 3)) {
+    const prefix = (4 - (a.byteOffset & 3)) & 3;
+    for (; i < prefix; i++) {
+      different |= a[i]! ^ b[i]!;
+    }
+    const words = (common - prefix) >>> 2;
+    const a32 = new Uint32Array(a.buffer, a.byteOffset + prefix, words);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset + prefix, words);
+    for (let w = 0; w < words; w++) {
+      different |= a32[w]! ^ b32[w]!;
+    }
+    i = prefix + (words << 2);
+  }
+  for (; i < common; i++) {
+    different |= a[i]! ^ b[i]!;
+  }
+  const longer = aLen >= bLen ? a : b;
+  const maxLen = aLen >= bLen ? aLen : bLen;
+  for (; i < maxLen; i++) {
+    different |= longer[i]!;
   }
   return different === 0;
 }
@@ -400,7 +437,29 @@ export function compareBytes(left: ByteSource, right: ByteSource): number {
   const a = asByteView(left);
   const b = asByteView(right);
   const length = Math.min(a.byteLength, b.byteLength);
-  for (let i = 0; i < length; i++) {
+  let i = 0;
+  if (length >= 16 && (a.byteOffset & 3) === (b.byteOffset & 3)) {
+    const prefix = (4 - (a.byteOffset & 3)) & 3;
+    for (; i < prefix; i++) {
+      const difference = a[i]! - b[i]!;
+      if (difference !== 0) return difference;
+    }
+    const words = (length - prefix) >>> 2;
+    const a32 = new Uint32Array(a.buffer, a.byteOffset + prefix, words);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset + prefix, words);
+    for (let w = 0; w < words; w++) {
+      if (a32[w] !== b32[w]) {
+        // Resolve the first differing byte in endian-independent byte order.
+        const off = prefix + (w << 2);
+        for (let k = off; k < off + 4; k++) {
+          const difference = a[k]! - b[k]!;
+          if (difference !== 0) return difference;
+        }
+      }
+    }
+    i = prefix + (words << 2);
+  }
+  for (; i < length; i++) {
     const difference = a[i]! - b[i]!;
     if (difference !== 0) return difference;
   }

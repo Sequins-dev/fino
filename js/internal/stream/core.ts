@@ -11,8 +11,13 @@
  * @internal
  */
 import { decodeUtf8 } from 'internal:encoding';
+import { RingQueue } from 'internal:collections/ring-queue';
+import { SerialQueue } from 'internal:concurrency/serial-queue';
 const LF_DELIMITER = new Uint8Array([10]);
+const EMPTY_BYTES = new Uint8Array(0);
 const SKIP_CHUNK_SIZE = 65536;
+const PULL_SLAB_SIZE = 65536;
+const PULL_COPY_THRESHOLD = 16384;
 // ---------------------------------------------------------------------------
 // Reader<T> — generic async producer of values
 // ---------------------------------------------------------------------------
@@ -92,72 +97,54 @@ function normalizeReadOptions(input?: number | BytesReadOptions): BytesReadOptio
   return out;
 }
 interface ReaderQueueState {
-  queue: ChannelSequence;
+  queue: SerialQueue;
   closed: () => boolean;
 }
 const readerQueues = new WeakMap<object, ReaderQueueState>();
 function queueReaderOperation<R>(
-  reader: object,
-  operation: () => Promise<R>,
+  reader: Reader<unknown, unknown>,
+  operation: () => R | Promise<R>,
   closedValue: () => R,
 ): Promise<R> {
-  const state = readerQueues.get(reader)!;
+  const state = readerQueues.get(reader);
+  if (state === undefined) {
+    if (reader.closed) return Promise.resolve(closedValue());
+    try {
+      const result = operation();
+      return result instanceof Promise ? result : Promise.resolve(result);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
   if (state.closed()) return Promise.resolve(closedValue());
-  return state.queue.run(() => (state.closed() ? Promise.resolve(closedValue()) : operation()));
+  return state.queue.run(() => (state.closed() ? closedValue() : operation()));
 }
 interface WriterQueueState {
-  queue: ChannelSequence;
+  queue: SerialQueue;
   closed: () => boolean;
-  pending: number;
 }
 const writerQueues = new WeakMap<object, WriterQueueState>();
 /** Queue a serialized operation on a subclass-defined `Writer`. @internal */
-export function queueWriterOperation<R>(writer: object, operation: () => Promise<R>): Promise<R> {
-  const state = writerQueues.get(writer)!;
+export function queueWriterOperation<R>(
+  writer: object,
+  operation: () => R | Promise<R>,
+): Promise<R> {
+  const state = writerQueues.get(writer);
+  if (state === undefined) {
+    if ((writer as Writer<unknown>).closed) return Promise.reject(new Error('Writer is closed'));
+    try {
+      const result = operation();
+      if (result === undefined) return RESOLVED as Promise<R>;
+      return result instanceof Promise ? result : Promise.resolve(result);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
   if (state.closed()) return Promise.reject(new Error('Writer is closed'));
-  state.pending++;
-  return state.queue.run(operation).then(
-    (value) => {
-      state.pending--;
-      return value;
-    },
-    (error) => {
-      state.pending--;
-      throw error;
-    },
-  );
+  return state.queue.run(operation);
 }
-function queueWriterClose(writer: object, operation: () => Promise<void>): Promise<void> {
-  return writerQueues.get(writer)!.queue.run(operation);
-}
-
-/**
- * Channel-backed operation sequence used by subclass-defined endpoints.
- *
- * State-backed endpoints put ordering in their state directly. Subclass-defined
- * endpoints feed their operations through a rendezvous channel so they retain
- * the same ordering contract without a parallel queue implementation.
- */
-class ChannelSequence {
-  #channel = new Channel<() => Promise<void>>();
-  constructor() {
-    void this.#consume();
-  }
-  run<T>(operation: () => Promise<T>): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const accepted = this.#channel.writer.write(async () => {
-        try {
-          resolve(await operation());
-        } catch (error) {
-          reject(error);
-        }
-      });
-      void accepted.catch(reject);
-    });
-  }
-  async #consume(): Promise<void> {
-    for await (const operation of this.#channel.reader) await operation();
-  }
+function queueWriterClose(writer: object, operation: () => void | Promise<void>): Promise<void> {
+  return writerQueues.get(writer)!.queue.close(operation);
 }
 /** Internal state consumed by the public `Reader` facade. */
 export interface ReadableState<T, Options = void> {
@@ -200,11 +187,11 @@ interface ByteReadRequest {
  * @internal
  */
 export class BytesChannelState implements BytesReadableState, BytesWritableState {
-  #reads: ByteReadRequest[] = [];
-  #reserves: Array<{
+  #reads = new RingQueue<ByteReadRequest>();
+  #reserves = new RingQueue<{
     resolve(buffer: Uint8Array): void;
     reject(error: unknown): void;
-  }> = [];
+  }>();
   #active: ByteReadRequest | null = null;
   #readerClosed = false;
   #readerError: Error | null = null;
@@ -277,22 +264,20 @@ export class BytesChannelState implements BytesReadableState, BytesWritableState
   }
 
   #pump(): void {
-    if (this.#active !== null) return;
-    const read = this.#reads.shift();
-    const reserve = this.#reserves.shift();
-    if (read === undefined || reserve === undefined) {
-      if (read !== undefined) this.#reads.unshift(read);
-      if (reserve !== undefined) this.#reserves.unshift(reserve);
-      return;
-    }
+    if (this.#active !== null || this.#reads.length === 0 || this.#reserves.length === 0) return;
+    const read = this.#reads.shift()!;
+    const reserve = this.#reserves.shift()!;
     this.#active = read;
     reserve.resolve(read.buffer);
   }
 
   async write(value: ArrayBuffer | ArrayBufferView): Promise<void> {
-    const source = ArrayBuffer.isView(value)
-      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-      : new Uint8Array(value);
+    const source =
+      value instanceof Uint8Array
+        ? value
+        : ArrayBuffer.isView(value)
+          ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          : new Uint8Array(value);
     let offset = 0;
     while (offset < source.byteLength) {
       const region = await this.reserve();
@@ -304,7 +289,7 @@ export class BytesChannelState implements BytesReadableState, BytesWritableState
   }
 
   flush(): Promise<void> {
-    return Promise.resolve();
+    return RESOLVED;
   }
 
   closeReader(error?: Error): void {
@@ -312,11 +297,11 @@ export class BytesChannelState implements BytesReadableState, BytesWritableState
     this.#readerClosed = true;
     this.#readerError = error ?? null;
     const reason = error ?? new ChannelCancelledError();
-    for (const request of this.#reads.splice(0)) {
+    for (const request of this.#reads.drain()) {
       if (error === undefined) request.resolve(READ_DONE);
       else request.reject(error);
     }
-    for (const reserve of this.#reserves.splice(0)) reserve.reject(reason);
+    for (const reserve of this.#reserves.drain()) reserve.reject(reason);
     if (this.#active !== null) {
       this.#active.reject(reason);
       this.#active = null;
@@ -324,22 +309,22 @@ export class BytesChannelState implements BytesReadableState, BytesWritableState
   }
 
   closeWriter(error?: Error): Promise<void> {
-    if (this.#writerClosed) return Promise.resolve();
+    if (this.#writerClosed) return RESOLVED;
     this.#writerClosed = true;
     this.#writerError = error ?? null;
     const reason = error ?? new Error('Writer is closed');
-    for (const reserve of this.#reserves.splice(0)) reserve.reject(reason);
+    for (const reserve of this.#reserves.drain()) reserve.reject(reason);
     if (this.#active !== null) {
       const request = this.#active;
       this.#active = null;
       if (error === undefined) request.resolve(READ_DONE);
       else request.reject(error);
     }
-    for (const request of this.#reads.splice(0)) {
+    for (const request of this.#reads.drain()) {
       if (error === undefined) request.resolve(READ_DONE);
       else request.reject(error);
     }
-    return Promise.resolve();
+    return RESOLVED;
   }
 }
 
@@ -353,10 +338,10 @@ interface ByteSegment {
 export class BufferedBytesChannelState implements BytesReadableState, BytesWritableState {
   protected readonly capacity: number;
   protected readonly growable: boolean;
-  #available: ByteSegment[] = [];
-  #committed: ByteSegment[] = [];
-  #reads: ByteReadRequest[] = [];
-  #reserves: Array<{ resolve(buffer: Uint8Array): void; reject(error: unknown): void }> = [];
+  #available = new RingQueue<ByteSegment>();
+  #committed = new RingQueue<ByteSegment>();
+  #reads = new RingQueue<ByteReadRequest>();
+  #reserves = new RingQueue<{ resolve(buffer: Uint8Array): void; reject(error: unknown): void }>();
   #reservation: ByteSegment | null = null;
   #readerClosed = false;
   #readerError: Error | null = null;
@@ -453,7 +438,7 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
     while (this.#reads.length > 0 && this.#committed.length > 0) {
       const request = this.#reads.shift()!;
       if (request.returnsBytes) {
-        const segment = this.#committed[0]!;
+        const segment = this.#committed.peek()!;
         const n = Math.min(request.buffer.byteLength, segment.committed - segment.offset);
         request.buffer.set(segment.buffer.subarray(segment.offset, segment.offset + n));
         segment.offset += n;
@@ -466,7 +451,7 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
       }
       let written = 0;
       while (written < request.buffer.byteLength && this.#committed.length > 0) {
-        const segment = this.#committed[0]!;
+        const segment = this.#committed.peek()!;
         const n = Math.min(request.buffer.byteLength - written, segment.committed - segment.offset);
         request.buffer.set(segment.buffer.subarray(segment.offset, segment.offset + n), written);
         written += n;
@@ -479,7 +464,7 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
       request.resolve(readResult(written));
     }
     if (this.#writerClosed && this.#reservation === null && this.#committed.length === 0) {
-      for (const request of this.#reads.splice(0)) {
+      for (const request of this.#reads.drain()) {
         if (this.#writerError === null) request.resolve(READ_DONE);
         else request.reject(this.#writerError);
       }
@@ -488,9 +473,12 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
   }
 
   async write(value: ArrayBuffer | ArrayBufferView): Promise<void> {
-    const source = ArrayBuffer.isView(value)
-      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-      : new Uint8Array(value);
+    const source =
+      value instanceof Uint8Array
+        ? value
+        : ArrayBuffer.isView(value)
+          ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          : new Uint8Array(value);
     let offset = 0;
     while (offset < source.byteLength) {
       const region = await this.reserve();
@@ -502,7 +490,7 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
   }
 
   flush(): Promise<void> {
-    return Promise.resolve();
+    return RESOLVED;
   }
 
   closeReader(error?: Error): void {
@@ -510,25 +498,25 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
     this.#readerClosed = true;
     this.#readerError = error ?? null;
     const reason = error ?? new ChannelCancelledError();
-    for (const request of this.#reads.splice(0)) {
+    for (const request of this.#reads.drain()) {
       if (error === undefined) request.resolve(READ_DONE);
       else request.reject(error);
     }
-    for (const reserve of this.#reserves.splice(0)) reserve.reject(reason);
+    for (const reserve of this.#reserves.drain()) reserve.reject(reason);
     if (this.#reservation !== null) {
       const segment = this.#reservation;
       this.#reservation = null;
       this.#recycle(segment);
     }
-    this.#committed = [];
+    this.#committed.clear();
     for (const waiter of this.#closeWaiters.splice(0)) waiter.reject(reason);
   }
 
   closeWriter(error?: Error): Promise<void> {
-    if (this.#writerClosed) return Promise.resolve();
+    if (this.#writerClosed) return RESOLVED;
     this.#writerClosed = true;
     this.#writerError = error ?? null;
-    for (const reserve of this.#reserves.splice(0))
+    for (const reserve of this.#reserves.drain())
       reserve.reject(error ?? new Error('Writer is closed'));
     if (this.#reservation !== null) {
       const segment = this.#reservation;
@@ -536,7 +524,7 @@ export class BufferedBytesChannelState implements BytesReadableState, BytesWrita
       this.#recycle(segment);
     }
     this.#pumpReads();
-    if (this.#committed.length === 0) return Promise.resolve();
+    if (this.#committed.length === 0) return RESOLVED;
     return new Promise((resolve, reject) => this.#closeWaiters.push({ resolve, reject }));
   }
 }
@@ -599,7 +587,7 @@ export class Reader<T, Options = void> implements AsyncIterator<T> {
         ? stateOrClose
         : (error) => stateOrClose.closeReader(error);
     if (this.#state === null)
-      readerQueues.set(this, { queue: new ChannelSequence(), closed: () => this.#closed });
+      readerQueues.set(this, { queue: new SerialQueue(), closed: () => this.#closed });
   }
   /** Wrap an async iterable in the standard pull-based reader facade. */
   static from<T>(source: AsyncIterable<T>): Reader<T> {
@@ -760,11 +748,7 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
   #stash: Uint8Array | null = null;
   #byteState: BytesReadableState | null;
   constructor(stateOrClose: BytesReadableState | ReaderCloseCallback = () => {}) {
-    super(
-      typeof stateOrClose === 'function'
-        ? stateOrClose
-        : (error) => stateOrClose.closeReader(error),
-    );
+    super(stateOrClose);
     this.#byteState = typeof stateOrClose === 'function' ? null : stateOrClose;
   }
   /**
@@ -820,14 +804,6 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
       return Promise.resolve(readResult(n));
     }
     return this.doReadInto(buffer, options);
-  }
-  async #fetch(maxBytes: number, options?: BytesReadOptions): Promise<Uint8Array | null> {
-    const buffer = new Uint8Array(maxBytes);
-    const result = await this.#fetchInto(buffer, options);
-    if (result.done) return null;
-    const n = result.value;
-    if (n < 0 || n > buffer.byteLength) throw new RangeError('doReadInto returned invalid length');
-    return buffer.subarray(0, n);
   }
   /**
    * Read one byte chunk.
@@ -965,14 +941,18 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
     let off = 0;
     const readOptions = normalizeReadOptions(options);
     while (off < n) {
-      const chunk = await this.#fetch(n - off, readOptions);
-      if (chunk === null) {
+      const target = off === 0 ? out : out.subarray(off);
+      const result = await this.#fetchInto(target, readOptions);
+      if (result.done) {
         // Stash whatever was read so the caller can still see it on the next read.
         if (off > 0) this.#stash = out.subarray(0, off).slice();
         return null;
       }
-      out.set(chunk, off);
-      off += chunk.byteLength;
+      const read = result.value;
+      if (read < 0 || read > target.byteLength) {
+        throw new RangeError('doReadInto returned invalid length');
+      }
+      off += read;
     }
     this.onConsume(n);
     return out;
@@ -1009,10 +989,14 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
   }
   async #readByte(options?: BytesReadOptions): Promise<number | null> {
     const readOptions = normalizeReadOptions(options);
-    const c = await this.#fetch(1, readOptions);
-    if (c === null || c.byteLength === 0) return null;
+    const one = new Uint8Array(1);
+    const result = await this.#fetchInto(one, readOptions);
+    if (result.done || result.value === 0) return null;
+    if (result.value < 0 || result.value > 1) {
+      throw new RangeError('doReadInto returned invalid length');
+    }
     this.onConsume(1);
-    return c[0]!;
+    return one[0]!;
   }
   /**
    * Read through the first delimiter occurrence.
@@ -1063,14 +1047,20 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
     // Growable accumulator — starts at min(256, max), doubles up to max.
     let buf = new Uint8Array(Math.min(256, max));
     let len = 0;
+    const one = new Uint8Array(1);
+    const dLen = delim.byteLength;
+    const lastDelim = delim[dLen - 1]!;
     while (true) {
-      const chunk = await this.#fetch(1, readOptions);
-      if (chunk === null || chunk.byteLength === 0) {
+      const result = await this.#fetchInto(one, readOptions);
+      if (result.done || result.value === 0) {
         // Stash whatever was read so the caller can still see it on the next read.
         if (len > 0) this.#stash = buf.subarray(0, len).slice();
         return null;
       }
-      const b = chunk[0]!;
+      if (result.value < 0 || result.value > 1) {
+        throw new RangeError('doReadInto returned invalid length');
+      }
+      const b = one[0]!;
       if (len >= max) {
         const stashed = new Uint8Array(len + 1);
         stashed.set(buf.subarray(0, len), 0);
@@ -1084,11 +1074,11 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
         buf = grown;
       }
       buf[len++] = b;
-      // Tail-match: compare the last delim.byteLength bytes against delim.
-      if (len >= delim.byteLength) {
-        const start = len - delim.byteLength;
+      // Tail-match: check the last byte first, then remaining delimiter bytes.
+      if (b === lastDelim && len >= dLen) {
+        const start = len - dLen;
         let match = true;
-        for (let i = 0; i < delim.byteLength; i++) {
+        for (let i = 0; i < dLen - 1; i++) {
           if (buf[start + i] !== delim[i]) {
             match = false;
             break;
@@ -1133,9 +1123,10 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
  * ```
  */
 export abstract class BufferedBytesReader extends BytesReader {
-  #chunks: Uint8Array[] = [];
+  #chunks = new RingQueue<Uint8Array>();
   #bufferedBytes = 0;
   #upstreamDone = false;
+  #readSlab: Uint8Array | null = null;
   /**
    * Pull one raw chunk from the underlying resource.
    *
@@ -1161,11 +1152,33 @@ export abstract class BufferedBytesReader extends BytesReader {
   ): Promise<ReadResult<number>>;
 
   async #pullChunk(options?: BytesReadOptions): Promise<Uint8Array | null> {
-    const buffer = new Uint8Array(65536);
+    let buffer = this.#readSlab;
+    if (buffer === null) {
+      buffer = new Uint8Array(PULL_SLAB_SIZE);
+    } else {
+      // Detach while in flight so a reentrant/aborted pull cannot alias it.
+      this.#readSlab = null;
+    }
     const result = await this.doPullInto(buffer, options);
-    if (result.done) return null;
+    if (result.done) {
+      // Release slab at EOF since no further pulls will happen.
+      return null;
+    }
     const n = result.value;
-    if (n < 0 || n > buffer.byteLength) throw new RangeError('doPullInto returned invalid length');
+    if (n < 0 || n > buffer.byteLength) {
+      this.#readSlab = buffer;
+      throw new RangeError('doPullInto returned invalid length');
+    }
+    if (n === 0) {
+      this.#readSlab = buffer;
+      return EMPTY_BYTES;
+    }
+    if (n < PULL_COPY_THRESHOLD) {
+      const copy = buffer.slice(0, n);
+      this.#readSlab = buffer;
+      return copy;
+    }
+    // Large read (>= 16 KiB): hand off slab directly; next pull allocates a fresh slab.
     return buffer.subarray(0, n);
   }
   /**
@@ -1301,13 +1314,13 @@ export abstract class BufferedBytesReader extends BytesReader {
       if (n === 0) continue;
       return readResult(n);
     }
-    const head = this.#chunks[0]!;
+    const head = this.#chunks.peek()!;
     const n = Math.min(head.byteLength, buffer.byteLength);
     buffer.set(head.subarray(0, n));
     if (head.byteLength === n) {
       this.#chunks.shift();
     } else {
-      this.#chunks[0] = head.subarray(n);
+      this.#chunks.setAt(0, head.subarray(n));
     }
     this.#bufferedBytes -= n;
     return readResult(n);
@@ -1385,7 +1398,7 @@ export abstract class BufferedBytesReader extends BytesReader {
       () => new Uint8Array(0),
     );
   }
-  async #peek(n: number, options?: BytesReadOptions): Promise<Uint8Array> {
+  async #fillTo(n: number, options?: BytesReadOptions): Promise<void> {
     while (this.#bufferedBytes < n && !this.#upstreamDone) {
       const chunk = await this.#pullChunk(options);
       if (chunk === null) {
@@ -1395,6 +1408,11 @@ export abstract class BufferedBytesReader extends BytesReader {
       if (chunk.byteLength === 0) continue;
       this.#chunks.push(chunk);
       this.#bufferedBytes += chunk.byteLength;
+    }
+  }
+  async #peek(n: number, options?: BytesReadOptions): Promise<Uint8Array> {
+    if (this.#bufferedBytes < n && !this.#upstreamDone) {
+      await this.#fillTo(n, options);
     }
     const want = Math.min(n, this.#bufferedBytes);
     if (want === 0) return new Uint8Array(0);
@@ -1419,52 +1437,69 @@ export abstract class BufferedBytesReader extends BytesReader {
    * ```
    *
    * @param delim Delimiter bytes to find.
+   * @param startOffset Optional byte offset in the current buffer at which to start scanning.
    * @returns Offset after the match, or `-1` when not found.
    */
-  scanBuffered(delim: Uint8Array): number {
-    if (delim.byteLength === 0 || this.#bufferedBytes < delim.byteLength) return -1;
-    // Flatten view (virtual index across chunk list).
-    // We only materialize cross-chunk checks for the overlap window.
+  scanBuffered(delim: Uint8Array, startOffset = 0): number {
+    const dLen = delim.byteLength;
+    if (dLen === 0 || this.#bufferedBytes < dLen) return -1;
+    if (startOffset < 0) startOffset = 0;
+    if (startOffset > this.#bufferedBytes - dLen) return -1;
+    const firstByte = delim[0]!;
+    const chunkCount = this.#chunks.length;
     let pos = 0;
-    for (let ci = 0; ci < this.#chunks.length; ci++) {
-      const chunk = this.#chunks[ci]!;
-      // Scan within this chunk.
-      const limit = chunk.byteLength - (delim.byteLength - 1);
-      for (let i = 0; i < limit; i++) {
-        if (chunk[i] !== delim[0]) continue;
-        // Check remainder of delim.
+    for (let ci = 0; ci < chunkCount; ci++) {
+      const chunk = this.#chunks.at(ci)!;
+      const cLen = chunk.byteLength;
+      if (pos + cLen <= startOffset) {
+        pos += cLen;
+        continue;
+      }
+      const chunkStart = startOffset > pos ? startOffset - pos : 0;
+      if (dLen === 1) {
+        const found = chunk.indexOf(firstByte, chunkStart);
+        if (found !== -1) return pos + found + 1;
+        pos += cLen;
+        continue;
+      }
+      // Scan within this chunk using SIMD-accelerated TypedArray.prototype.indexOf.
+      const limit = cLen - (dLen - 1);
+      let i = chunkStart;
+      while (i < limit) {
+        const idx = chunk.indexOf(firstByte, i);
+        if (idx === -1 || idx >= limit) break;
         let match = true;
-        for (let d = 1; d < delim.byteLength; d++) {
-          if (chunk[i + d] !== delim[d]) {
+        for (let d = 1; d < dLen; d++) {
+          if (chunk[idx + d] !== delim[d]) {
             match = false;
             break;
           }
         }
-        if (match) return pos + i + delim.byteLength;
+        if (match) return pos + idx + dLen;
+        i = idx + 1;
       }
       // Check the cross-chunk overlap window at the end of this chunk.
-      const overlapStart = Math.max(0, chunk.byteLength - (delim.byteLength - 1));
-      outer: for (let i = overlapStart; i < chunk.byteLength; i++) {
-        if (chunk[i] !== delim[0]) continue;
-        // Build a virtual slice across chunks to compare against delim.
-        let virtIdx = 0;
-        let globalOff = pos + i;
-        let g = globalOff;
-        // Walk chunk-list from this point.
+      let ov = Math.max(chunkStart, limit);
+      while (ov < cLen) {
+        const idx = chunk.indexOf(firstByte, ov);
+        if (idx === -1) break;
         let cj = ci;
-        let cOff = i;
-        for (; virtIdx < delim.byteLength; virtIdx++, g++, cOff++) {
-          // Advance chunk if needed.
-          while (cj < this.#chunks.length && cOff >= this.#chunks[cj]!.byteLength) {
-            cOff -= this.#chunks[cj]!.byteLength;
+        let cOff = idx;
+        let match = true;
+        for (let d = 0; d < dLen; d++, cOff++) {
+          while (cj < chunkCount && cOff >= this.#chunks.at(cj)!.byteLength) {
+            cOff -= this.#chunks.at(cj)!.byteLength;
             cj++;
           }
-          if (cj >= this.#chunks.length) continue outer;
-          if (this.#chunks[cj]![cOff] !== delim[virtIdx]) continue outer;
+          if (cj >= chunkCount || this.#chunks.at(cj)![cOff] !== delim[d]) {
+            match = false;
+            break;
+          }
         }
-        return globalOff + delim.byteLength;
+        if (match) return pos + idx + dLen;
+        ov = idx + 1;
       }
-      pos += chunk.byteLength;
+      pos += cLen;
     }
     return -1;
   }
@@ -1531,12 +1566,23 @@ export abstract class BufferedBytesReader extends BytesReader {
       () => null,
     );
   }
-  async #readExactlyBuffered(n: number, options?: BytesReadOptions): Promise<Uint8Array | null> {
+  #readExactlyBuffered(
+    n: number,
+    options?: BytesReadOptions,
+  ): Uint8Array | null | Promise<Uint8Array | null> {
     n = normalizeMaxBytes(n, 'n');
     if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
     if (n === 0) return new Uint8Array(0);
-    const peeked = await this.#peek(n, options);
-    if (peeked.byteLength < n) return null;
+    if (this.#bufferedBytes >= n) return this.takeBuffered(n);
+    if (this.#upstreamDone) return null;
+    return this.#readExactlyBufferedAsync(n, options);
+  }
+  async #readExactlyBufferedAsync(
+    n: number,
+    options?: BytesReadOptions,
+  ): Promise<Uint8Array | null> {
+    await this.#fillTo(n, options);
+    if (this.#bufferedBytes < n) return null;
     return this.takeBuffered(n);
   }
   /**
@@ -1580,16 +1626,19 @@ export abstract class BufferedBytesReader extends BytesReader {
     if (delim.byteLength === 0) throw new Error('readUntil: empty delimiter');
     max = normalizeMaxBytes(max, 'max');
     if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
+    let scanFrom = 0;
+    const overlap = delim.byteLength - 1;
     while (true) {
-      // Scan buffered data first (no upstream pull needed if already buffered).
-      const end = this.scanBuffered(delim);
+      // Scan buffered data from incremental cursor (no rescanning earlier bytes).
+      const end = this.scanBuffered(delim, scanFrom);
       if (end >= 0) {
         if (end > max) throw new Error(`readUntil: max ${max} bytes exceeded`);
         return this.takeBuffered(end);
       }
       if (this.#bufferedBytes > max) throw new Error(`readUntil: max ${max} bytes exceeded`);
       if (this.#upstreamDone) return null;
-      // Pull one more chunk and scan again.
+      const prevBuffered = this.#bufferedBytes;
+      // Pull one more chunk and scan from the overlap boundary.
       const chunk = await this.#pullChunk(options);
       if (chunk === null) {
         this.#upstreamDone = true;
@@ -1598,6 +1647,7 @@ export abstract class BufferedBytesReader extends BytesReader {
       if (chunk.byteLength > 0) {
         this.#chunks.push(chunk);
         this.#bufferedBytes += chunk.byteLength;
+        scanFrom = Math.max(0, prevBuffered - overlap);
       }
     }
   }
@@ -1626,8 +1676,9 @@ export abstract class BufferedBytesReader extends BytesReader {
   async #readLineBuffered(max: number, options?: BytesReadOptions): Promise<string | null> {
     max = normalizeMaxBytes(max, 'max');
     if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
+    let scanFrom = 0;
     while (true) {
-      const end = this.scanBuffered(LF_DELIMITER);
+      const end = this.scanBuffered(LF_DELIMITER, scanFrom);
       if (end >= 0) {
         if (end > max) throw new Error(`readLine: max ${max} bytes exceeded`);
         const raw = this.takeBuffered(end);
@@ -1640,6 +1691,7 @@ export abstract class BufferedBytesReader extends BytesReader {
         if (this.#bufferedBytes === 0) return null;
         return decodeUtf8(this.takeBuffered(this.#bufferedBytes));
       }
+      const prevBuffered = this.#bufferedBytes;
       const chunk = await this.#pullChunk(options);
       if (chunk === null) {
         this.#upstreamDone = true;
@@ -1649,6 +1701,7 @@ export abstract class BufferedBytesReader extends BytesReader {
       if (chunk.byteLength > 0) {
         this.#chunks.push(chunk);
         this.#bufferedBytes += chunk.byteLength;
+        scanFrom = prevBuffered;
       }
     }
   }
@@ -1678,13 +1731,13 @@ export abstract class BufferedBytesReader extends BytesReader {
     if (n === 0) return 0;
     let remaining = n;
     while (remaining > 0 && this.#chunks.length > 0) {
-      const head = this.#chunks[0]!;
+      const head = this.#chunks.peek()!;
       if (head.byteLength <= remaining) {
         remaining -= head.byteLength;
         this.#bufferedBytes -= head.byteLength;
         this.#chunks.shift();
       } else {
-        this.#chunks[0] = head.subarray(remaining);
+        this.#chunks.setAt(0, head.subarray(remaining));
         this.#bufferedBytes -= remaining;
         remaining = 0;
       }
@@ -1716,42 +1769,47 @@ export abstract class BufferedBytesReader extends BytesReader {
   #sliceBuffered(n: number, consume: boolean): Uint8Array {
     if (n === 0) return new Uint8Array(0);
     // Fast path: first chunk has at least n bytes.
-    const head = this.#chunks[0]!;
+    const head = this.#chunks.peek()!;
     if (head.byteLength >= n) {
-      const out = head.subarray(0, n);
       if (consume) {
         if (head.byteLength === n) {
           this.#chunks.shift();
-        } else {
-          this.#chunks[0] = head.subarray(n);
+          this.#bufferedBytes -= n;
+          // Exact-sized owned chunk can be handed off directly without copying.
+          if (head.byteOffset === 0 && head.buffer.byteLength === n) return head;
+          return head.slice();
         }
+        this.#chunks.setAt(0, head.subarray(n));
         this.#bufferedBytes -= n;
       }
-      return out.slice();
+      return head.slice(0, n);
     }
     // Multi-chunk path.
     const out = new Uint8Array(n);
     let off = 0;
-    let idx = 0;
-    while (off < n && idx < this.#chunks.length) {
-      const c = this.#chunks[idx]!;
-      const take = Math.min(c.byteLength, n - off);
-      out.set(c.subarray(0, take), off);
-      off += take;
-      if (consume) {
+    if (consume) {
+      while (off < n && this.#chunks.length > 0) {
+        const c = this.#chunks.peek()!;
+        const take = Math.min(c.byteLength, n - off);
+        out.set(c.subarray(0, take), off);
+        off += take;
         if (take === c.byteLength) {
-          idx++;
+          this.#chunks.shift();
         } else {
-          this.#chunks[idx] = c.subarray(take);
+          this.#chunks.setAt(0, c.subarray(take));
           break;
         }
-      } else {
+      }
+      this.#bufferedBytes -= n;
+    } else {
+      let idx = 0;
+      while (off < n && idx < this.#chunks.length) {
+        const c = this.#chunks.at(idx)!;
+        const take = Math.min(c.byteLength, n - off);
+        out.set(c.subarray(0, take), off);
+        off += take;
         idx++;
       }
-    }
-    if (consume) {
-      this.#chunks.splice(0, idx);
-      this.#bufferedBytes -= n;
     }
     return out;
   }
@@ -1805,8 +1863,7 @@ export class Writer<T> {
         ? stateOrClose
         : (error) => stateOrClose.closeWriter(error);
     if (this.#state === null) {
-      const state = { queue: new ChannelSequence(), closed: () => this.#closed, pending: 0 };
-      writerQueues.set(this, state);
+      writerQueues.set(this, { queue: new SerialQueue(), closed: () => this.#closed });
     }
   }
   /**
@@ -1985,11 +2042,7 @@ export class Writer<T> {
 export class BytesWriter extends Writer<ArrayBuffer | ArrayBufferView> {
   #byteState: BytesWritableState | null;
   constructor(stateOrClose: BytesWritableState | WriterCloseCallback = () => {}) {
-    super(
-      typeof stateOrClose === 'function'
-        ? stateOrClose
-        : (error) => stateOrClose.closeWriter(error),
-    );
+    super(stateOrClose);
     this.#byteState = typeof stateOrClose === 'function' ? null : stateOrClose;
   }
   /**
@@ -2035,11 +2088,18 @@ export class BytesWriter extends Writer<ArrayBuffer | ArrayBufferView> {
    * @param data Bytes to write.
    * @returns A promise that resolves after all bytes are accepted.
    */
-  async write(data: ArrayBuffer | ArrayBufferView): Promise<void> {
-    const arr = ArrayBuffer.isView(data)
-      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-      : new Uint8Array(data);
-    await queueWriterOperation(this, () => this.doWrite(arr));
+  write(data: ArrayBuffer | ArrayBufferView): Promise<void> {
+    const arr =
+      data instanceof Uint8Array
+        ? data
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new Uint8Array(data);
+    if (this.#byteState !== null) {
+      if (this.closed) return Promise.reject(new Error('Writer is closed'));
+      return this.#byteState.write(arr);
+    }
+    return queueWriterOperation(this, () => this.doWrite(arr));
   }
   /**
    * Write multiple buffers in order.
@@ -2195,18 +2255,23 @@ export abstract class BufferedBytesWriter extends BytesWriter {
    * Coalesce or emit one buffer, assuming the queue is already held.
    *
    * @param buf Bytes to write.
-   * @returns A promise that resolves after bytes are buffered or emitted.
+   * @returns Nothing when buffered synchronously, or a promise when flushing.
    */
-  async #writeHeld(buf: Uint8Array): Promise<void> {
+  #writeHeld(buf: Uint8Array): Promise<void> | void {
     if (buf.byteLength >= this.#buf.byteLength) {
       // Bypass: write is large enough that coalescing doesn't help.
-      await this._flushHeld();
-      return this.doFlush(buf);
+      return this.#writeBypassHeld(buf);
     }
-    if (!this._directAccumulate(buf)) {
-      await this._flushHeld();
-      this._directAccumulate(buf);
-    }
+    if (this._directAccumulate(buf)) return;
+    return this.#flushAndAccumulateHeld(buf);
+  }
+  async #writeBypassHeld(buf: Uint8Array): Promise<void> {
+    await this._flushHeld();
+    return this.doFlush(buf);
+  }
+  async #flushAndAccumulateHeld(buf: Uint8Array): Promise<void> {
+    await this._flushHeld();
+    this._directAccumulate(buf);
   }
   /**
    * Create a buffered byte writer.
@@ -2297,8 +2362,30 @@ export abstract class BufferedBytesWriter extends BytesWriter {
    * @param buf Bytes to write.
    * @returns A promise that resolves after bytes are buffered or flushed.
    */
+  override write(data: ArrayBuffer | ArrayBufferView): Promise<void> {
+    const arr =
+      data instanceof Uint8Array
+        ? data
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new Uint8Array(data);
+    // Uncontended small write fitting in the coalesce buffer: accumulate
+    // synchronously and return the shared resolved Promise with zero allocation.
+    const state = writerQueues.get(this);
+    if (
+      state !== undefined &&
+      !state.closed() &&
+      !state.queue.busy &&
+      this.doWrite === BufferedBytesWriter.prototype.doWrite &&
+      arr.byteLength < this.#buf.byteLength &&
+      this._directAccumulate(arr)
+    ) {
+      return RESOLVED;
+    }
+    return queueWriterOperation(this, () => this.doWrite(arr));
+  }
   protected doWrite(buf: Uint8Array): Promise<void> {
-    return this.#writeHeld(buf);
+    return this.#writeHeld(buf) ?? RESOLVED;
   }
   /**
    * Write multiple byte buffers through the coalescing buffer.
@@ -2319,11 +2406,34 @@ export abstract class BufferedBytesWriter extends BytesWriter {
    * @returns A promise that resolves after all selected vectors are buffered or flushed.
    */
   writev(vecs: Uint8Array[], count: number = vecs.length): Promise<void> {
+    const state = writerQueues.get(this);
+    if (state !== undefined && !state.closed() && !state.queue.busy) {
+      const cap = this.#buf.byteLength;
+      let total = 0;
+      let canAccumulate = true;
+      for (let i = 0; i < count; i++) {
+        const v = vecs[i];
+        if (!v || v.byteLength === 0) continue;
+        if (v.byteLength >= cap) {
+          canAccumulate = false;
+          break;
+        }
+        total += v.byteLength;
+      }
+      if (canAccumulate && this.#pending + total <= cap) {
+        for (let i = 0; i < count; i++) {
+          const v = vecs[i];
+          if (v && v.byteLength > 0) this._directAccumulate(v);
+        }
+        return RESOLVED;
+      }
+    }
     return queueWriterOperation(this, async () => {
       for (let i = 0; i < count; i++) {
         const v = vecs[i];
         if (!v || v.byteLength === 0) continue;
-        await this.#writeHeld(v);
+        const pending = this.#writeHeld(v);
+        if (pending !== undefined) await pending;
       }
     });
   }
@@ -2374,8 +2484,12 @@ export abstract class BufferedBytesWriter extends BytesWriter {
    *
    * @returns A promise that resolves after pending bytes are emitted.
    */
-  override async flush(): Promise<void> {
-    await queueWriterOperation(this, () => this._flushHeld());
+  override flush(): Promise<void> {
+    return queueWriterOperation(this, () => {
+      const slice = this._takePending();
+      if (slice === null) return;
+      return this.doFlush(slice);
+    });
   }
   /**
    * Return the buffered bytes (a copy) and reset the pending count.
@@ -2586,7 +2700,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   #admittedSize = 0;
   #queuedSize = 0;
   #length = 0;
-  #receivers: ChannelReceiver<T>[] = [];
+  #receivers = new RingQueue<ChannelReceiver<T>>();
   #drainWaiters: Array<{ resolve(): void; reject(reason: unknown): void }> = [];
   #closed = false;
   #closeError: Error | null = null;
@@ -2865,8 +2979,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
       return;
     }
     const onAbort = (): void => {
-      const index = this.#receivers.indexOf(receiver);
-      if (index !== -1) this.#receivers.splice(index, 1);
+      this.#receivers.remove(receiver);
       reject(signal.reason);
     };
     const receiver: ChannelReceiver<T> = {
@@ -2907,9 +3020,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
     this.#accepting = false;
     this.#closeError = error ?? null;
     if (this.#head !== null) return;
-    const receivers = this.#receivers;
-    this.#receivers = [];
-    for (const receiver of receivers) settleEnd(receiver, this.#closeError);
+    for (const receiver of this.#receivers.drain()) settleEnd(receiver, this.#closeError);
     this.#notifyDrained();
   }
   /**
@@ -2943,9 +3054,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
       entry = entry.next;
     }
     for (const waiter of this.#drainWaiters.splice(0)) waiter.reject(failure);
-    const receivers = this.#receivers;
-    this.#receivers = [];
-    for (const receiver of receivers) settleEnd(receiver, this.#cancelError);
+    for (const receiver of this.#receivers.drain()) settleEnd(receiver, this.#cancelError);
   }
   #closeAndDrain(error?: Error): Promise<void> {
     this.close(error);

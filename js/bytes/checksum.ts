@@ -239,9 +239,14 @@ export function fnv1a64(data: BytesLike, seed: bigint = FNV1A64_OFFSET): bigint 
  * counterpart of `fnv1a32Text`.
  */
 export function fnv1a64Text(text: string, seed: bigint = FNV1A64_OFFSET): bigint {
-  let hash = BigInt.asUintN(64, seed);
+  const value = BigInt.asUintN(64, seed);
+  let high = Number(value >> 32n);
+  let low = Number(value & 0xffffffffn);
   for (let i = 0; i < text.length; i++) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n);
+    low = (low ^ text.charCodeAt(i)) >>> 0;
+    const product = low * 0x1b3;
+    high = (Math.imul(high, 0x1b3) + Math.floor(product / 0x100000000) + (low << 8)) >>> 0;
+    low = product >>> 0;
   }
-  return hash;
+  return (BigInt(high) << 32n) | BigInt(low);
 }

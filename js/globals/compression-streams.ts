@@ -107,6 +107,13 @@ const DECOMPRESS_FORMATS: Record<
  * channel so the transformer can flush its final block; aborting it fails the
  * channel, which propagates the abort reason to the readable side.
  */
+const COMPRESSION_INPUT_HIGH_WATER_MARK = 64 * 1024;
+
+function _toCancelError(reason: unknown): Error | undefined {
+  if (reason === undefined) return undefined;
+  return reason instanceof Error ? reason : new Error(String(reason));
+}
+
 function _makeStreams(
   factory: () => {
     transform(input: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>;
@@ -116,10 +123,13 @@ function _makeStreams(
   writable: WritableStream;
 } {
   // ---- Input channel -------------------------------------------------------
-  // Unbounded Channel<Uint8Array>: the WritableStream sink enqueues chunks
-  // synchronously via trySend(), and the compression generator consumes them
-  // through the channel's async iterator.
-  const input = new Channel<Uint8Array>({ highWaterMark: Infinity });
+  // Bounded byte-budgeted Channel<Uint8Array>: applies backpressure through
+  // WritableStream when a producer outpaces the compression/decompression
+  // consumer, while keeping small sequential writes non-blocking.
+  const input = new Channel<Uint8Array>({
+    highWaterMark: COMPRESSION_INPUT_HIGH_WATER_MARK,
+    size: (chunk) => Math.max(1, chunk.byteLength),
+  });
   // ---- Writable side -------------------------------------------------------
   const writable = new WritableStream(
     {
@@ -137,7 +147,7 @@ function _makeStreams(
         } else {
           bytes = new Uint8Array(chunk as ArrayBuffer);
         }
-        input.trySend(bytes);
+        return input.send(bytes);
       },
       close() {
         input.close();
@@ -149,7 +159,31 @@ function _makeStreams(
     undefined,
   );
   // ---- Compression / decompression chain -----------------------------------
-  const outputIterable = factory().transform(input);
+  // Cancel the input channel if the readable side errors or is cancelled so
+  // any parked writer backpressure wakes and rejects instead of hanging.
+  const rawOutput = factory().transform(input);
+  const outputIterable: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      const iter = rawOutput[Symbol.asyncIterator]();
+      return {
+        async next() {
+          try {
+            const result = await iter.next();
+            if (result.done) input.cancel();
+            return result;
+          } catch (error) {
+            input.cancel(_toCancelError(error));
+            throw error;
+          }
+        },
+        async return(reason?: unknown) {
+          input.cancel(_toCancelError(reason));
+          if (iter.return) return iter.return(reason);
+          return { done: true as const, value: undefined };
+        },
+      };
+    },
+  };
   const readable = ReadableStream.from(outputIterable);
   return {
     readable,

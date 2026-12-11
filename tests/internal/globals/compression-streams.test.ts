@@ -279,3 +279,40 @@ describe('[Symbol.toStringTag]', () => {
     );
   });
 });
+
+describe('backpressure and cancellation', () => {
+  it('CompressionStream exerts backpressure when producer outpaces consumer', async (t) => {
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    const bigChunk = new Uint8Array(40 * 1024).fill(97);
+
+    // First 40 KiB fits inside the 64 KiB channel high-water mark.
+    await writer.write(bigChunk);
+    // Second 40 KiB exceeds 64 KiB and must park until the readable side is drained.
+    let secondSettled = false;
+    const secondWrite = writer.write(bigChunk).then(() => {
+      secondSettled = true;
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    t.equal(secondSettled, false, 'write above channel high-water mark parks for backpressure');
+
+    const closePromise = secondWrite.then(() => writer.close());
+    const compressed = await collect(cs.readable);
+    await closePromise;
+    t.equal(secondSettled, true, 'draining readable unblocks parked write');
+    const restored = decompress(compressed, { format: 'gzip' });
+    t.equal(restored.byteLength, 80 * 1024, 'all backpressured bytes round-tripped');
+  });
+
+  it('cancelling readable unblocks a parked CompressionStream write', async (t) => {
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    const bigChunk = new Uint8Array(40 * 1024).fill(98);
+
+    await writer.write(bigChunk);
+    const parked = writer.write(bigChunk);
+    await new Promise((r) => setTimeout(r, 10));
+    await cs.readable.cancel(new Error('consumer stopped'));
+    await t.rejects(() => parked, /consumer stopped/, 'parked write rejects on readable cancel');
+  });
+});
