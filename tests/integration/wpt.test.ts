@@ -79,16 +79,7 @@ const hasManifest = WPT_MANIFEST.entries.length > 0;
 const categoryFilter = env.FINO_WPT_CATEGORY;
 const pathFilter = env.FINO_WPT_PATH;
 const fileLevel = env.FINO_WPT_FILE_LEVEL === '1';
-const deferredCategories = new Map([
-  [
-    'encoding',
-    [
-      'deferred: full WHATWG Encoding WPT coverage needs legacy decoder tables',
-      'and stateful encoders/decoders before this category can be useful for',
-      'category-by-category conformance work',
-    ].join(' '),
-  ],
-]);
+const deferredCategories = new Map<string, string>();
 function selectedEntries(): WptManifestEntry[] {
   let entries = WPT_MANIFEST.entries;
   if (categoryFilter !== undefined && categoryFilter.length > 0) {

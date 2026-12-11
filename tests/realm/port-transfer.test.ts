@@ -23,14 +23,22 @@ function nextMessage(port: MessagePort, timeout = 2e3): Promise<MessageEvent> {
   });
 }
 describe('MessagePort transfer', () => {
-  it('structuredClone rejects direct MessagePort transfer with DataCloneError', (t) => {
+  it('structuredClone transfers MessagePort and neuters the source port', async (t) => {
     const { port1, port2 } = new MessageChannel();
     try {
+      const { port: moved } = structuredClone({ port: port1 }, { transfer: [port1] });
+      t.ok(moved instanceof MessagePort, 'transferred port is a MessagePort');
+      t.ok(moved !== port1, 'transferred port is a distinct instance');
       t.throws(
-        () => structuredClone({ port: port1 }, { transfer: [port1 as any] }),
+        () => structuredClone({ port: port1 }, { transfer: [port1] }),
         isDataCloneError,
-        'direct structuredClone MessagePort transfer throws',
+        'already-transferred port cannot be transferred again',
       );
+      const msg = nextMessage(port2);
+      moved.postMessage('via structuredClone');
+      const ev = await msg;
+      t.equal(ev.data, 'via structuredClone', 'transferred port communicates with partner');
+      moved.close();
     } finally {
       port1.close();
       port2.close();

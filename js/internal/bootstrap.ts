@@ -123,6 +123,8 @@ import {
   QuotaExceededError,
   TextEncoder,
   TextDecoder,
+  TextEncoderStream,
+  TextDecoderStream,
   atob,
   btoa,
   structuredClone,
@@ -153,6 +155,7 @@ import {
   BroadcastChannel,
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
+import { _registerStreamConstructors } from '../globals/encoding.ts';
 import { isTlsAvailable } from './openssl/ssl.ts';
 import {
   addControlHandler,
@@ -223,6 +226,11 @@ if (typeof Atomics !== 'undefined' && typeof Atomics.waitAsync === 'function') {
 }
 
 const globalEventTarget = new EventTarget();
+_registerStreamConstructors({
+  ReadableStream: ReadableStream as unknown as typeof globalThis.ReadableStream,
+  WritableStream: WritableStream as unknown as typeof globalThis.WritableStream,
+  TransformStream: TransformStream as unknown as typeof globalThis.TransformStream,
+});
 function defineGlobal(name: string, value: unknown, enumerable = false): void {
   ObjectDefineProperty(globalThis, name, {
     value,
@@ -262,6 +270,8 @@ const _globalBindings: Record<string, unknown> = {
   QuotaExceededError,
   TextEncoder,
   TextDecoder,
+  TextEncoderStream,
+  TextDecoderStream,
   atob,
   btoa,
   structuredClone,

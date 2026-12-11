@@ -56,7 +56,6 @@
   "js/globals/broadcast-channel.ts": 3,
   "js/globals/console.ts": 8,
   "js/globals/crypto.ts": 3,
-  "js/globals/encoding.ts": 2,
   "js/globals/messaging.ts": 15,
   "js/globals/webstreams.ts": 3,
   "js/internal/bootstrap.ts": 2,

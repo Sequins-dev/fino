@@ -46,7 +46,11 @@
  *
  */
 import { Event, EventTarget, _markEventTrusted } from './eventtarget.ts';
-import { DOMException, _structuredCloneWithTransferMap } from './encoding.ts';
+import {
+  DOMException,
+  _registerMessagePortTransferHelper,
+  _structuredCloneWithTransferMap,
+} from './encoding.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import { getWakeReadFd } from 'internal:thread-port';
 import { transitSend, transitRecv } from 'internal:transit-port';
@@ -387,6 +391,47 @@ export class MessagePort extends EventTarget {
     _activePorts.delete(this);
     this.#partner = null;
     partner?._upgradeToTransit(p2Handle, p2WakeReadFd);
+  }
+  /**
+   * Report whether this port is eligible for structured-clone transfer.
+   *
+   * @internal
+   */
+  _canTransfer(): boolean {
+    return !this.#closed && !this.#neutered;
+  }
+  /**
+   * Transfer this port within the current isolate, moving its entanglement,
+   * queued messages, and transit handle (if any) to a fresh MessagePort and
+   * neutering this endpoint.
+   *
+   * @internal
+   */
+  _transferSameIsolate(): MessagePort {
+    const fresh = new MessagePort();
+    if (this.#transitHandle !== null) {
+      fresh.#transitHandle = this.#transitHandle;
+      fresh.#transitWakeReadFd = this.#transitWakeReadFd;
+      if (this.#started && this.#transitWakeReadFd >= 0) {
+        removeRead(this.#transitWakeReadFd);
+      }
+      this.#transitHandle = null;
+      this.#transitWakeReadFd = -1;
+    } else {
+      const partner = this.#partner;
+      if (this.#queue.length > 0) {
+        fresh.#queue.push(...this.#queue.splice(0));
+      }
+      this.#partner = null;
+      if (partner !== null) {
+        fresh._entangle(partner);
+        partner._entangle(fresh);
+      }
+    }
+    this.#neutered = true;
+    this.#started = false;
+    _activePorts.delete(this);
+    return fresh;
   }
   /**
    * Create a new MessagePort in transit mode (the receiving Q side after a
@@ -825,3 +870,26 @@ export function _flushPorts(): number {
   }
   return dispatched;
 }
+
+_registerMessagePortTransferHelper({
+  isMessagePort: (v) => v instanceof MessagePort,
+  isMessageChannel: (v) => v instanceof MessageChannel,
+  canTransferMessagePort: (port) => (port as MessagePort)._canTransfer(),
+  transferMessagePort: (port) => (port as MessagePort)._transferSameIsolate(),
+  createMessageChannel: () => {
+    const channel = new MessageChannel();
+    return { port1: channel.port1, port2: channel.port2 };
+  },
+  postMessage: (port, message) => {
+    (port as MessagePort).postMessage(message);
+  },
+  setOnMessage: (port, handler) => {
+    (port as MessagePort).onmessage = handler ? (ev) => handler(ev.data) : null;
+  },
+  setOnMessageError: (port, handler) => {
+    (port as MessagePort).onmessageerror = handler ? () => handler() : null;
+  },
+  closePort: (port) => {
+    (port as MessagePort).close();
+  },
+});

@@ -99,18 +99,19 @@ export function decodeUtf8(
     if (b0 < 128) {
       cp = b0;
       seqLen = 1;
-    } else if ((b0 & 224) === 192) {
+    } else if (b0 >= 194 && b0 <= 223) {
       cp = b0 & 31;
       seqLen = 2;
-    } else if ((b0 & 240) === 224) {
+    } else if (b0 >= 224 && b0 <= 239) {
       cp = b0 & 15;
       seqLen = 3;
-    } else if ((b0 & 248) === 240) {
+    } else if (b0 >= 240 && b0 <= 244) {
       cp = b0 & 7;
       seqLen = 4;
     } else {
       if (fatal)
         throw new TypeError(`TextDecoder: invalid byte 0x${b0.toString(16)} at index ${i}`);
+      first = false;
       units[n++] = 0xfffd;
       i++;
       continue;
@@ -126,6 +127,7 @@ export function decodeUtf8(
       if (invalidSecond) {
         if (fatal)
           throw new TypeError(`TextDecoder: invalid byte 0x${b1.toString(16)} at index ${i + 1}`);
+        first = false;
         units[n++] = 0xfffd;
         i++;
         continue;
@@ -149,6 +151,7 @@ export function decodeUtf8(
     }
     if (!valid) {
       if (fatal) throw new TypeError(`TextDecoder: incomplete sequence at index ${i}`);
+      first = false;
       units[n++] = 0xfffd;
       i += missingContinuation ? bytes.length - i : invalidContinuationOffset;
       continue;
