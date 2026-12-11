@@ -51,8 +51,10 @@ describe('fino:format/typescript transpileFiles', () => {
     const js = (await app.handle(new Request('http://local/src/mod.js'))) as Response;
     t.equal(await js.text(), 'fallback', 'non-TypeScript files fall through');
 
+    // Encoded slash `%2f` preserves the traversal segment past WHATWG URL dot-segment
+    // normalization so `transpileFiles` exercises its own 403 traversal guard.
     const traversal = (await app.handle(
-      new Request('http://local/src/%2e%2e/secret.ts'),
+      new Request('http://local/src/%2e%2e%2fsecret.ts'),
     )) as Response;
     t.equal(traversal.status, 403, 'path traversal is rejected');
   });

@@ -1,164 +1,83 @@
 /**
- * URLPattern global (WHATWG URL Pattern API)
+ * URLPattern global (WHATWG URL Pattern Standard).
  *
- * URLPattern lets you declare a pattern for URL matching and then test or
- * match URLs against it. The release baseline is routing-oriented: matching
- * request URLs by protocol, hostname, path, search, and hash, and extracting
- * named groups from path and host patterns such as `/users/:id`.
+ * Pure-TypeScript implementation of the WHATWG URL Pattern Standard
+ * (https://urlpattern.spec.whatwg.org/) and WebIDL interface descriptors.
+ * Implements the §2.1 constructor string parser state machine, §2.3
+ * `URLPatternInit` processing with `baseURL` inheritance and relative pathname
+ * resolution, §3.2 strict/lenient tokenizer, §3.3 part parser, canonical
+ * pattern string generator, and UnicodeSets (`v`-flag) RegExp compiler, plus
+ * §1.3 component canonicalization callbacks (including IPv6 hostname patterns).
+ * Also implements `generate()` and `URLPattern.compareComponent()`.
  *
- * The implementation follows the broad WHATWG URL Pattern Standard shape
- * (https://urlpattern.spec.whatwg.org/) but is not strict tokenizer parity. It
- * processes patterns per URL component (protocol, username, password, hostname,
- * port, pathname, search, hash) so you can match any combination of URL parts.
- * Coverage locks object and string constructors, baseURL resolution, named
- * parameters, wildcard and regexp groups, repeat modifiers, escaped literals,
- * `hasRegExpGroups`, `ignoreCase`, and percent-encoding boundaries used by
- * routing code.
- *
- *
- * ## Architecture: tokenize → compile → match
- *
- * Pattern processing is a two-stage pipeline:
- *
- * **Stage 1 — Tokenize** (`_tokenize`):
- * The pattern string is scanned character by character into a flat token
- * array. Token types:
- *   - `T_TEXT` — literal text to match verbatim
- *   - `T_ESCAPED` — a `\x`-escaped literal character
- *   - `T_NAME` — a `:name` named parameter
- *   - `T_PATTERN` — a `(regex)` custom regex group
- *   - `T_ASTERISK` — a bare `*` wildcard
- *   - `T_OPEN` / `T_CLOSE` — `{` / `}` non-capturing group delimiters
- *   - `T_MODIFIER` — `?`, `+` (follows a group or name)
- *   - `T_END` — sentinel
- *
- * **Stage 2 — Compile** (`_compileTokens`):
- * Tokens are converted to a `RegExp` and a parallel `keys` array:
- *   - `T_TEXT` → `_escapeRe(value)` (escaped literal)
- *   - `T_NAME` → `(pattern)modifier` where pattern defaults to
- *     `[^delimiter]+?` (matches everything except the delimiter, e.g. `/`
- *     for pathname) unless a `T_PATTERN` immediately follows the name
- *   - `T_PATTERN` → `(regex)modifier` with an auto-generated numeric key
- *   - `T_ASTERISK` → `(.*)` with an auto-generated numeric key
- *   - `T_OPEN` group → `(?:inner)modifier` (non-capturing group in regex)
- *
- * The `keys` array parallels the regex capturing groups: `keys[i].name` is
- * the name (or auto-generated index string) of capture group `i+1`.
- *
- *
- * ## Per-component options
- *
- * Each URL component is compiled with different `options.delimiter`:
- *   - `pathname` uses `'/'` as the delimiter, so `:name` matches a single
- *     path segment by default (stops at the next `/`)
- *   - `hostname` uses `'.'` as the delimiter, so `:sub` matches a single
- *     subdomain label
- *   - other components (search, hash, protocol, etc.) have no delimiter,
- *     so `:name` matches any non-empty run of characters
- *
- *
- * ## String constructor input
- *
- * When `URLPattern` is constructed with a string (e.g.
- * `new URLPattern('https://example.com/users/:id')`), the string is parsed
- * into its URL components first using `_parsePatternInitString()`. This function
- * finds the scheme, authority, path, search, and hash sections by scanning
- * for the structural characters (`:`, `//`, `/`, `?`, `#`) while respecting
- * `(...)` and `{...}` groups that may contain those characters. A `baseURL`
- * option can provide defaults for any missing components.
- *
- *
- * ## exec() and test()
- *
- * `exec(input)` tries to match `input` (a URL string or URL object) against
- * all compiled components. If all match, it returns a result object with
- * per-component `{ input, groups }` values. `test(input)` is just
- * `exec(input) !== null`.
- *
- *
- * ## Canonicalization
- *
- * Literal pattern text is canonicalized on construction, mirroring the spec's
- * per-component encoding callbacks: text in username, password, pathname,
- * search, and hash patterns is percent-encoded with that component's encode
- * set, and literal hostname patterns are canonicalized through the URL parser
- * (Unicode labels become punycode). The component getters return the
- * canonical pattern string, so `new URLPattern({ pathname: '/café' }).pathname`
- * reads back as `'/caf%C3%A9'`, and `(.*)` groups read back as `*` wildcards.
- * Bodies of custom `(regexp)` groups are used verbatim — no encoding is
- * applied inside them.
- *
- *
- * ## Beyond matching
- *
- * `generate(component, groups)` runs a pattern in reverse, substituting
- * `:name` groups to produce a concrete component string. The static
- * `URLPattern.compareComponent(component, left, right)` orders two patterns
- * by routing precedence so routers can sort more-specific routes first.
- *
- *
- * ## What is NOT implemented
- *
- * - Strict WHATWG tokenizer state machine parity. This uses a hand-rolled
- *   scanner that covers the routing syntax but may differ in edge cases.
- *
+ * Useful references:
+ * - WHATWG URL Pattern Standard: https://urlpattern.spec.whatwg.org/
+ * - WHATWG URL Pattern §1.3 (Canonicalization): https://urlpattern.spec.whatwg.org/#canon
+ * - WHATWG URL Pattern §2.1 (Constructor String Parser): https://urlpattern.spec.whatwg.org/#constructor-string-parsing
+ * - WHATWG URL Pattern §3 (Pattern Strings): https://urlpattern.spec.whatwg.org/#pattern-strings
  *
  * ```ts no_run
  * // URLPattern is available via globalThis
  *
- * // Object form (most precise):
  * const p = new URLPattern({ pathname: '/users/:id' });
  * p.test('https://example.com/users/42');  // true
  * p.exec('https://example.com/users/42');
- * // → { pathname: { input: '/users/42', groups: { id: '42' } }, ... }
+ * // -> { pathname: { input: '/users/42', groups: { id: '42' } }, ... }
  *
- * // String form:
- * const q = new URLPattern('https://example.com/users/:id');
+ * const q = new URLPattern('http{s}?://example.com/users/:id');
  * q.test('https://example.com/users/42');  // true
- *
- * // Supported pattern syntax (per component):
- * //   :name         — named param, matches non-delimiter chars by default
- * //   :name(regex)  — named param with custom regex
- * //   (regex)       — unnamed group with custom regex
- * //   *             — wildcard, matches anything
- * //   {group}       — non-capturing group
- * //   ?  +  *       — modifiers after :name, (regex), {group}, or *
- * //   \x            — literal escape
  * ```
  *
  */
+import { patchWebIdlInterface } from 'internal:globals/webidl';
 import { URL } from './url.ts';
+
 // ---------------------------------------------------------------------------
-// Internal types
+// Internal types & constants
 // ---------------------------------------------------------------------------
-/**
- * A single lexical token produced by the pattern tokenizer (`_tokenize`).
- * `type` is one of the `T_*` constants; `value` carries the literal text,
- * parameter name, regexp body, or modifier character where applicable.
- */
+
+type URLPatternComponentName =
+  | 'protocol'
+  | 'username'
+  | 'password'
+  | 'hostname'
+  | 'port'
+  | 'pathname'
+  | 'search'
+  | 'hash';
+
+type PatternModifier = '' | '?' | '*' | '+';
+type PartType = 'fixed-text' | 'regexp' | 'segment-wildcard' | 'full-wildcard';
+
 interface Token {
   type: number;
-  value?: string;
+  index: number;
+  value: string;
 }
-/**
- * One compiled URL component: the canonical pattern string, the anchored
- * matching regexp, and `keys` naming each capture group (`keys[i]` describes
- * regexp group `i + 1`).
- */
-interface CompiledPattern {
+
+interface PatternPart {
+  type: PartType;
+  value: string;
+  modifier: PatternModifier;
+  name: string;
+  prefix: string;
+  suffix: string;
+}
+
+interface PatternOptions {
+  delimiterCodePoint: string;
+  prefixCodePoint: string;
+  ignoreCase: boolean;
+}
+
+interface CompiledComponent {
   pattern: string;
   regexp: RegExp;
-  keys: Array<{
-    name: string;
-  }>;
+  groupNames: string[];
   hasRegExpGroups: boolean;
+  parts: PatternPart[];
 }
-/**
- * Per-component dictionary accepted by the `URLPattern` constructor and by
- * `test()`/`exec()` as pre-split input. When constructing, missing components
- * default to the `*` wildcard; when matching, they default to the empty
- * string. `baseURL` fills in components the dictionary leaves unset.
- */
+
 interface URLPatternInit {
   protocol?: string;
   username?: string;
@@ -170,51 +89,16 @@ interface URLPatternInit {
   hash?: string;
   baseURL?: string;
 }
-/**
- * Constructor options. `ignoreCase: true` compiles every component regexp
- * with the `i` flag so matching is case-insensitive.
- */
+
 interface URLPatternOptions {
   ignoreCase?: boolean;
 }
-/**
- * Result of parsing a constructor pattern string; components absent from the
- * string remain `undefined` so they can later default to `*` or be filled
- * from a `baseURL`.
- */
-interface ParsedURLPatternInit {
-  protocol: string | undefined;
-  username: string | undefined;
-  password: string | undefined;
-  hostname: string | undefined;
-  port: string | undefined;
-  pathname: string | undefined;
-  search: string | undefined;
-  hash: string | undefined;
-}
-/**
- * Per-component match result from `exec()`: the component string that was
- * matched and the captured groups keyed by parameter name (or numeric index
- * for unnamed groups). Groups skipped by an optional modifier are `undefined`.
- */
+
 interface URLPatternComponentResult {
   input: string;
   groups: Record<string, string | undefined>;
 }
-/**
- * Structural pattern piece used by `URLPattern.compareComponent()` to rank
- * routing precedence: text sorts after regexp, name, and wildcard parts.
- */
-interface URLPatternComparePart {
-  kind: 'text' | 'name' | 'regexp' | 'wildcard' | 'group';
-  value?: string;
-  modifier?: string;
-  parts?: URLPatternComparePart[];
-}
-/**
- * Fully-resolved URL components extracted from a `test()`/`exec()` input,
- * with protocol/search/hash stripped of their `:`/`?`/`#` prefixes.
- */
+
 interface URLComponentDict {
   protocol: string;
   username: string;
@@ -225,846 +109,40 @@ interface URLComponentDict {
   search: string;
   hash: string;
 }
-/**
- * Names of the eight URL components a URLPattern matches independently.
- */
-type URLPatternComponentName =
-  | 'protocol'
-  | 'username'
-  | 'password'
-  | 'hostname'
-  | 'port'
-  | 'pathname'
-  | 'search'
-  | 'hash';
-// ---------------------------------------------------------------------------
-// Pattern tokenizer
-// ---------------------------------------------------------------------------
-const T_END = 0;
-const T_TEXT = 1;
-const T_ESCAPED = 2;
+
+interface URLPatternResult {
+  inputs: Array<string | URLPatternInit>;
+  protocol: URLPatternComponentResult;
+  username: URLPatternComponentResult;
+  password: URLPatternComponentResult;
+  hostname: URLPatternComponentResult;
+  port: URLPatternComponentResult;
+  pathname: URLPatternComponentResult;
+  search: URLPatternComponentResult;
+  hash: URLPatternComponentResult;
+}
+
+const T_OPEN = 0;
+const T_CLOSE = 1;
+const T_REGEXP = 2;
 const T_NAME = 3;
-const T_PATTERN = 4;
-const T_ASTERISK = 5;
-const T_OPEN = 6;
-const T_CLOSE = 7;
-const T_MODIFIER = 8;
-const NAME_START_RE = /[\w$\p{ID_Start}]/u;
-const NAME_CONTINUE_RE = /[\w$\u200C\u200D\p{ID_Continue}]/u;
-function _readCodePoint(
-  str: string,
-  index: number,
-): {
-  value: string;
-  next: number;
-} | null {
-  if (index >= str.length) return null;
-  const cp = str.codePointAt(index);
-  if (cp === undefined) return null;
-  const value = String.fromCodePoint(cp);
-  return {
-    value,
-    next: index + value.length,
-  };
-}
-function _consumeName(
-  str: string,
-  index: number,
-): {
-  name: string;
-  next: number;
-} | null {
-  const first = _readCodePoint(str, index);
-  if (!first || !NAME_START_RE.test(first.value)) return null;
-  let name = first.value;
-  let next = first.next;
-  while (next < str.length) {
-    const current = _readCodePoint(str, next);
-    if (!current || !NAME_CONTINUE_RE.test(current.value)) break;
-    name += current.value;
-    next = current.next;
-  }
-  return {
-    name,
-    next,
-  };
-}
-function _tokenize(pattern: string): Token[] {
-  const tokens: Token[] = [];
-  let i = 0;
-  let textBuf = '';
-  function flushText() {
-    if (textBuf) {
-      tokens.push({
-        type: T_TEXT,
-        value: textBuf,
-      });
-      textBuf = '';
-    }
-  }
-  while (i < pattern.length) {
-    const ch = pattern[i]!;
-    if (ch === '\\' && i + 1 < pattern.length) {
-      flushText();
-      tokens.push({
-        type: T_ESCAPED,
-        value: pattern[i + 1]!,
-      });
-      i += 2;
-      continue;
-    }
-    if (ch === ':') {
-      const consumed = _consumeName(pattern, i + 1);
-      const name = consumed?.name ?? '';
-      if (name) {
-        flushText();
-        tokens.push({
-          type: T_NAME,
-          value: name,
-        });
-        i = consumed!.next;
-      } else {
-        throw new TypeError('Invalid URLPattern parameter name');
-      }
-      continue;
-    }
-    if (ch === '(') {
-      flushText();
-      let depth = 1;
-      let regex = '';
-      i++;
-      while (i < pattern.length) {
-        const c = pattern[i]!;
-        if (c === '\\' && i + 1 < pattern.length) {
-          regex += c + pattern[i + 1]!;
-          i += 2;
-          continue;
-        }
-        if (c === '(') {
-          depth++;
-          regex += c;
-          i++;
-          continue;
-        }
-        if (c === ')') {
-          depth--;
-          i++;
-          if (depth === 0) break;
-          regex += c;
-          continue;
-        }
-        regex += c;
-        i++;
-      }
-      if (depth !== 0) throw new TypeError('Unmatched ( in URLPattern');
-      if (regex === '') throw new TypeError('Empty regexp group in URLPattern');
-      tokens.push({
-        type: T_PATTERN,
-        value: regex,
-      });
-      continue;
-    }
-    if (ch === '{') {
-      flushText();
-      tokens.push({ type: T_OPEN });
-      i++;
-      continue;
-    }
-    if (ch === '}') {
-      flushText();
-      tokens.push({ type: T_CLOSE });
-      i++;
-      continue;
-    }
-    if (ch === '*') {
-      flushText();
-      tokens.push({ type: T_ASTERISK });
-      i++;
-      continue;
-    }
-    if (ch === '?' || ch === '+') {
-      flushText();
-      tokens.push({
-        type: T_MODIFIER,
-        value: ch,
-      });
-      i++;
-      continue;
-    }
-    textBuf += ch;
-    i++;
-  }
-  flushText();
-  tokens.push({ type: T_END });
-  return tokens;
-}
-// ---------------------------------------------------------------------------
-// Pattern compiler  tokens → { regexp, keys }
-// ---------------------------------------------------------------------------
-function _escapeRe(str: string): string {
-  return str.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-}
-function _toHex2(byte: number): string {
-  return byte.toString(16).toUpperCase().padStart(2, '0');
-}
-function _pctEncodeCP(cp: number): string {
-  if (cp < 128) return '%' + _toHex2(cp);
-  if (cp < 2048) {
-    return '%' + _toHex2(192 | (cp >> 6)) + '%' + _toHex2(128 | (cp & 63));
-  }
-  if (cp < 65536) {
-    return (
-      '%' +
-      _toHex2(224 | (cp >> 12)) +
-      '%' +
-      _toHex2(128 | ((cp >> 6) & 63)) +
-      '%' +
-      _toHex2(128 | (cp & 63))
-    );
-  }
-  return (
-    '%' +
-    _toHex2(240 | (cp >> 18)) +
-    '%' +
-    _toHex2(128 | ((cp >> 12) & 63)) +
-    '%' +
-    _toHex2(128 | ((cp >> 6) & 63)) +
-    '%' +
-    _toHex2(128 | (cp & 63))
-  );
-}
-function _percentEncode(str: string, encodeSet: string): string {
-  let result = '';
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i]!;
-    const code = str.charCodeAt(i);
-    if (c === '%' && i + 2 < str.length && /^[0-9A-Fa-f]{2}$/.test(str.slice(i + 1, i + 3))) {
-      result += str.slice(i, i + 3);
-      i += 2;
-      continue;
-    }
-    if (code <= 31 || code === 127 || code > 126) {
-      let cp = code;
-      if (code >= 55296 && code <= 56319 && i + 1 < str.length) {
-        const lo = str.charCodeAt(i + 1);
-        if (lo >= 56320 && lo <= 57343) {
-          cp = 65536 + ((code - 55296) << 10) + (lo - 56320);
-          i++;
-        } else {
-          cp = 65533;
-        }
-      } else if (code >= 56320 && code <= 57343) {
-        cp = 65533;
-      }
-      result += _pctEncodeCP(cp);
-      continue;
-    }
-    if (encodeSet.indexOf(c) >= 0) {
-      result += _pctEncodeCP(code);
-      continue;
-    }
-    result += c;
-  }
-  return result;
-}
-function _componentEncodeSet(component: URLPatternComponentName): string {
-  if (component === 'username' || component === 'password') return ' "\'#/:;<=>?@[\\]^`{|}~';
-  if (component === 'pathname') return ' "#<>?`{}';
-  if (component === 'search') return ' "#\'<>';
-  if (component === 'hash') return ' "\'<>`';
-  return '';
-}
-function _canonicalizeComponentText(component: URLPatternComponentName, value: string): string {
-  if (component === 'hostname') return _canonicalizeHostnameText(value);
-  if (component === 'protocol' || component === 'port') return value;
-  return _percentEncode(value, _componentEncodeSet(component));
-}
-function _canonicalizeHostnameText(value: string): string {
-  if (value === '' || value === '*') return value;
-  try {
-    return new URL(`http://${value}/`).hostname;
-  } catch (_) {
-    return value;
-  }
-}
-function _canonicalizeLiteralHostname(value: string): string {
-  if (value === '' || value === '*') return value;
-  if (/[ %<>?@[\]^|]/.test(value)) {
-    throw new TypeError('URLPattern: invalid hostname pattern');
-  }
-  try {
-    return new URL(`http://${value}/`).hostname;
-  } catch (_) {
-    throw new TypeError('URLPattern: invalid hostname pattern');
-  }
-}
-function _escapePatternLiteral(value: string): string {
-  return value.replace(/[\\:*+?{}()]/g, '\\$&');
-}
-function _isLiteralPattern(tokens: Token[]): boolean {
-  for (const token of tokens) {
-    if (token.type === T_END || token.type === T_TEXT) continue;
-    return false;
-  }
-  return true;
-}
-function _peekModifier(tokens: Token[], i: number): string {
-  const tok = tokens[i];
-  if (!tok) return '';
-  if (tok.type === T_MODIFIER) return tok.value ?? '';
-  if (tok.type === T_ASTERISK) return '*';
-  return '';
-}
-/**
- * Apply a modifier (+, *, ?) to a regex pattern string, generating a single
- * capture group. For + and * with a delimiter, generates a segment-aware
- * pattern so that `:name+` on pathname matches multiple /-separated segments.
- */
-function _applyModifier(pat: string, mod: string, escapedDelim: string): string {
-  if (mod === '+') {
-    if (escapedDelim) {
-      return '(' + pat + '(?:' + escapedDelim + pat + ')*)';
-    }
-    return '((?:' + pat + ')+)';
-  }
-  if (mod === '*') {
-    if (escapedDelim) {
-      return '(' + pat + '(?:' + escapedDelim + pat + ')*)?';
-    }
-    return '((?:' + pat + ')*)';
-  }
-  if (mod === '?') {
-    return '(' + pat + ')?';
-  }
-  return '(' + pat + ')';
-}
-function _consumeModifier(
-  tokens: Token[],
-  i: number,
-): {
-  modifier: string;
-  next: number;
-} {
-  const modifier = _peekModifier(tokens, i);
-  return {
-    modifier,
-    next: modifier ? i + 1 : i,
-  };
-}
-function _appendWildcardPattern(src: string, mod: string, escapedDelim: string): string {
-  if ((mod === '?' || mod === '*') && escapedDelim && src.endsWith(escapedDelim)) {
-    return src.slice(0, -escapedDelim.length) + '(?:' + escapedDelim + '(.*))?';
-  }
-  return src + '(.*)';
-}
-function _canonicalPatternString(
-  tokens: Token[],
-  component: URLPatternComponentName,
-  start = 0,
-): {
-  value: string;
-  index: number;
-} {
-  let out = '';
-  let i = start;
-  while (tokens[i]!.type !== T_END && tokens[i]!.type !== T_CLOSE) {
-    const tok = tokens[i]!;
-    if (tok.type === T_TEXT) {
-      out += _canonicalizeComponentText(component, tok.value ?? '');
-      i++;
-      continue;
-    }
-    if (tok.type === T_ESCAPED) {
-      const value = tok.value ?? '';
-      const encoded = _canonicalizeComponentText(component, value);
-      out += encoded === value ? '\\' + value : encoded;
-      i++;
-      continue;
-    }
-    if (tok.type === T_ASTERISK) {
-      const mod = _peekModifier(tokens, i + 1);
-      out += '*' + mod;
-      i += mod ? 2 : 1;
-      continue;
-    }
-    if (tok.type === T_PATTERN) {
-      const mod = _peekModifier(tokens, i + 1);
-      out += tok.value === '.*' ? '*' + mod : '(' + (tok.value ?? '') + ')' + mod;
-      i += mod ? 2 : 1;
-      continue;
-    }
-    if (tok.type === T_NAME) {
-      out += ':' + (tok.value ?? '');
-      i++;
-      if (tokens[i]!.type === T_PATTERN) {
-        out += '(' + (tokens[i]!.value ?? '') + ')';
-        i++;
-      }
-      const mod = _peekModifier(tokens, i);
-      if (mod) {
-        out += mod;
-        i++;
-      }
-      continue;
-    }
-    if (tok.type === T_OPEN) {
-      const group = _canonicalPatternString(tokens, component, i + 1);
-      i = group.index;
-      if (tokens[i]!.type === T_CLOSE) i++;
-      const mod = _peekModifier(tokens, i);
-      if (mod) {
-        out += '{' + group.value + '}' + mod;
-        i++;
-      } else {
-        out += group.value;
-      }
-      continue;
-    }
-    if (tok.type === T_MODIFIER) {
-      out += tok.value ?? '';
-      i++;
-      continue;
-    }
-    i++;
-  }
-  return {
-    value: out,
-    index: i,
-  };
-}
-function _compileTokens(
-  tokens: Token[],
-  options: {
-    delimiter?: string;
-  } | null,
-  ignoreCase = false,
-): {
-  regexp: RegExp;
-  keys: Array<{
-    name: string;
-  }>;
-  hasRegExpGroups: boolean;
-} {
-  const delimiter = options && options.delimiter ? options.delimiter : '';
-  const defaultPat = delimiter ? '[^' + _escapeRe(delimiter) + ']+?' : '.+?';
-  const escapedDelim = delimiter ? _escapeRe(delimiter) : '';
-  const keys: Array<{
-    name: string;
-  }> = [];
-  let groupIndex = 0;
-  let src = '';
-  let i = 0;
-  let hasRegExpGroups = false;
-  while (tokens[i]!.type !== T_END) {
-    const tok = tokens[i]!;
-    if (tok.type === T_TEXT) {
-      src += _escapeRe(tok.value!);
-      i++;
-      continue;
-    }
-    if (tok.type === T_ESCAPED) {
-      src += _escapeRe(tok.value!);
-      i++;
-      continue;
-    }
-    if (tok.type === T_ASTERISK) {
-      // Wildcards get numeric string keys per spec (unnamed groups), but do NOT
-      // count as regexp groups for hasRegExpGroups.
-      keys.push({ name: String(groupIndex++) });
-      const modifier = _consumeModifier(tokens, i + 1);
-      src = _appendWildcardPattern(src, modifier.modifier, escapedDelim);
-      i = modifier.next;
-      continue;
-    }
-    if (tok.type === T_NAME) {
-      const name = tok.value!;
-      i++;
-      let pat;
-      if (tokens[i]!.type === T_PATTERN) {
-        pat = tokens[i]!.value!;
-        // A named param with a custom regexp counts as a regexp group.
-        hasRegExpGroups = true;
-        i++;
-      } else {
-        pat = defaultPat;
-      }
-      const mod = _peekModifier(tokens, i);
-      if (mod) i++;
-      keys.push({ name });
-      src += _applyModifier(pat, mod, escapedDelim);
-      continue;
-    }
-    if (tok.type === T_PATTERN) {
-      keys.push({ name: String(groupIndex++) });
-      i++;
-      const modifier = _consumeModifier(tokens, i);
-      i = modifier.next;
-      if (tok.value === '.*') {
-        src = _appendWildcardPattern(src, modifier.modifier, escapedDelim);
-      } else {
-        // Explicit unnamed regexp group — always counts as a regexp group.
-        hasRegExpGroups = true;
-        src += _applyModifier(tok.value!, modifier.modifier, escapedDelim);
-      }
-      continue;
-    }
-    if (tok.type === T_OPEN) {
-      i++;
-      let innerSrc = '';
-      let depth = 1;
-      while (tokens[i]!.type !== T_END) {
-        if (tokens[i]!.type === T_CLOSE) {
-          depth--;
-          if (depth === 0) {
-            i++;
-            break;
-          }
-        }
-        if (tokens[i]!.type === T_OPEN) depth++;
-        const inner = tokens[i]!;
-        if (inner.type === T_TEXT) {
-          innerSrc += _escapeRe(inner.value!);
-          i++;
-        } else if (inner.type === T_ESCAPED) {
-          innerSrc += _escapeRe(inner.value!);
-          i++;
-        } else if (inner.type === T_NAME) {
-          keys.push({ name: inner.value! });
-          i++;
-          let ipat;
-          if (tokens[i]!.type === T_PATTERN) {
-            ipat = tokens[i]!.value!;
-            hasRegExpGroups = true;
-            i++;
-          } else {
-            ipat = defaultPat;
-          }
-          innerSrc += '(' + ipat + ')';
-        } else if (inner.type === T_PATTERN) {
-          hasRegExpGroups = true;
-          keys.push({ name: String(groupIndex++) });
-          innerSrc += '(' + inner.value! + ')';
-          i++;
-        } else if (inner.type === T_ASTERISK) {
-          keys.push({ name: String(groupIndex++) });
-          innerSrc += '(.*)';
-          i++;
-        } else {
-          i++;
-        }
-      }
-      const mod = _peekModifier(tokens, i);
-      if (mod) i++;
-      src += '(?:' + innerSrc + ')' + mod;
-      continue;
-    }
-    // Skip unexpected modifier or close at outer level.
-    i++;
-  }
-  return {
-    regexp: new RegExp('^' + src + '$', ignoreCase ? 'i' : ''),
-    keys,
-    hasRegExpGroups,
-  };
-}
-function _compilePattern(
-  pattern: string,
-  options: {
-    delimiter?: string;
-  } | null,
-  component: URLPatternComponentName,
-  ignoreCase = false,
-): CompiledPattern {
-  const tokens = _tokenize(pattern);
-  if (component === 'hostname' && _isLiteralPattern(tokens)) {
-    const canonicalHostname = _canonicalizeLiteralHostname(pattern);
-    const compiled = _compileTokens(_tokenize(canonicalHostname), options, ignoreCase);
-    return {
-      pattern: canonicalHostname,
-      regexp: compiled.regexp,
-      keys: compiled.keys,
-      hasRegExpGroups: compiled.hasRegExpGroups,
-    };
-  }
-  const compiled = _compileTokens(tokens, options, ignoreCase);
-  const canonical = _canonicalPatternString(tokens, component).value;
-  const canonicalCompiled =
-    canonical === pattern ? compiled : _compileTokens(_tokenize(canonical), options, ignoreCase);
-  return {
-    pattern: canonical,
-    regexp: canonicalCompiled.regexp,
-    keys: canonicalCompiled.keys,
-    hasRegExpGroups: canonicalCompiled.hasRegExpGroups,
-  };
-}
-// ---------------------------------------------------------------------------
-// URL structure parser for string constructor input
-// ---------------------------------------------------------------------------
-// Scan str for the last @ that is not inside ( ) or { }
-function _findAt(str: string): number {
-  let depth = 0;
-  let last = -1;
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (c === '(' || c === '{') depth++;
-    else if (c === ')' || c === '}') depth--;
-    else if (c === '@' && depth === 0) last = i;
-  }
-  return last;
-}
-// Split "hostname:port" where port is the part after the last bare colon.
-// Handles IPv6 bracket notation.
-function _splitHostPort(str: string): {
-  hostname: string;
-  port: string;
-} {
-  if (str.startsWith('[')) {
-    const end = str.indexOf(']');
-    if (end !== -1 && end + 1 < str.length && str[end + 1] === ':') {
-      return {
-        hostname: str.slice(0, end + 1),
-        port: str.slice(end + 2),
-      };
-    }
-    return {
-      hostname: str,
-      port: '',
-    };
-  }
-  let depth = 0;
-  let lastColon = -1;
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (c === '(' || c === '{') depth++;
-    else if (c === ')' || c === '}') depth--;
-    else if (c === ':' && depth === 0) lastColon = i;
-  }
-  if (lastColon === -1)
-    return {
-      hostname: str,
-      port: '',
-    };
-  return {
-    hostname: str.slice(0, lastColon),
-    port: str.slice(lastColon + 1),
-  };
-}
-/**
- * Scan a string (post-authority) for pathname, search, and hash components,
- * respecting pattern syntax so that a '?' modifier (:name?) is not confused
- * with a URL search delimiter.
- *
- * Rule: '?' is a search delimiter unless the immediately preceding token is
- * a named param (:name), a pattern group ((...)), a brace group ({...}),
- * or an asterisk (*). In those cases '?' is a modifier.
- */
-function _splitPathnameSearchHash(str: string): {
-  pathname: string;
-  search: string | undefined;
-  hash: string | undefined;
-} {
-  let pathname = '';
-  let search: string | undefined;
-  let hash: string | undefined;
-  let i = 0;
-  let lastWasParam = false;
-  while (i < str.length) {
-    const ch = str[i]!;
-    if (ch === '\\' && i + 1 < str.length) {
-      pathname += ch + str[i + 1]!;
-      i += 2;
-      lastWasParam = false;
-      continue;
-    }
-    if (ch === ':') {
-      const consumed = _consumeName(str, i + 1);
-      if (consumed) {
-        pathname += ':' + consumed.name;
-        i = consumed.next;
-        lastWasParam = true;
-      } else {
-        pathname += ':';
-        i++;
-        lastWasParam = false;
-      }
-      continue;
-    }
-    if (ch === '(') {
-      let depth = 1,
-        group = ch;
-      i++;
-      while (i < str.length && depth > 0) {
-        const c = str[i]!;
-        if (c === '\\' && i + 1 < str.length) {
-          group += c + str[i + 1]!;
-          i += 2;
-          continue;
-        }
-        if (c === '(') depth++;
-        else if (c === ')') depth--;
-        group += c;
-        i++;
-      }
-      pathname += group;
-      lastWasParam = true;
-      continue;
-    }
-    if (ch === '{') {
-      let depth = 1,
-        group = ch;
-      i++;
-      while (i < str.length && depth > 0) {
-        if (str[i] === '{') depth++;
-        else if (str[i] === '}') depth--;
-        group += str[i++];
-      }
-      pathname += group;
-      lastWasParam = true;
-      continue;
-    }
-    if (ch === '*') {
-      pathname += ch;
-      i++;
-      lastWasParam = true;
-      continue;
-    }
-    if (ch === '?') {
-      if (lastWasParam) {
-        pathname += ch;
-        i++;
-        lastWasParam = false;
-        continue;
-      }
-      // URL search delimiter
-      const rest = str.slice(i + 1);
-      const hIdx = rest.indexOf('#');
-      if (hIdx !== -1) {
-        search = rest.slice(0, hIdx);
-        hash = rest.slice(hIdx + 1);
-      } else {
-        search = rest;
-      }
-      return {
-        pathname,
-        search,
-        hash,
-      };
-    }
-    if (ch === '+' && lastWasParam) {
-      pathname += ch;
-      i++;
-      lastWasParam = false;
-      continue;
-    }
-    if (ch === '#') {
-      hash = str.slice(i + 1);
-      return {
-        pathname,
-        search,
-        hash,
-      };
-    }
-    pathname += ch;
-    i++;
-    lastWasParam = false;
-  }
-  return {
-    pathname,
-    search,
-    hash,
-  };
-}
-/**
- * Parse a URLPattern constructor string into a component init object.
- * Returns an object with the same shape as a URLPatternInit, but any
- * component not present in the string is left as undefined.
- */
-function _parsePatternInitString(input: string): ParsedURLPatternInit {
-  const result: ParsedURLPatternInit = {
-    protocol: undefined,
-    username: undefined,
-    password: undefined,
-    hostname: undefined,
-    port: undefined,
-    pathname: undefined,
-    search: undefined,
-    hash: undefined,
-  };
-  let str = input;
-  let hasAuthority = false;
-  // Detect "protocol://" where the protocol part contains no URL-special chars.
-  // Regex: letters/digits/+/- before "://"
-  const protoMatch = /^([a-zA-Z][a-zA-Z0-9+\-.]*):\/\//.exec(str);
-  if (protoMatch) {
-    result.protocol = protoMatch[1];
-    str = str.slice(protoMatch[0].length);
-    hasAuthority = true;
-  } else if (str.startsWith('//')) {
-    str = str.slice(2);
-    hasAuthority = true;
-  }
-  if (hasAuthority) {
-    // Find end of authority: first unbracketed /, ?, or #
-    let authEnd = -1;
-    let depth = 0;
-    let inBracket = false;
-    for (let i = 0; i < str.length; i++) {
-      const c = str[i];
-      if (c === '[') inBracket = true;
-      else if (c === ']') inBracket = false;
-      else if (c === '(' || c === '{') depth++;
-      else if (c === ')' || c === '}') depth--;
-      else if (!inBracket && depth === 0 && (c === '/' || c === '?' || c === '#')) {
-        authEnd = i;
-        break;
-      }
-    }
-    const authority = authEnd !== -1 ? str.slice(0, authEnd) : str;
-    str = authEnd !== -1 ? str.slice(authEnd) : '';
-    const atIdx = _findAt(authority);
-    let hostPort;
-    if (atIdx !== -1) {
-      const creds = authority.slice(0, atIdx);
-      const colonIdx = creds.indexOf(':');
-      if (colonIdx !== -1) {
-        result.username = creds.slice(0, colonIdx);
-        result.password = creds.slice(colonIdx + 1);
-      } else {
-        result.username = creds;
-        result.password = '';
-      }
-      hostPort = authority.slice(atIdx + 1);
-    } else {
-      hostPort = authority;
-    }
-    const ps = _splitHostPort(hostPort);
-    result.hostname = ps.hostname;
-    result.port = ps.port;
-  }
-  const parts = _splitPathnameSearchHash(str);
-  if (parts.pathname) result.pathname = parts.pathname;
-  if (parts.search !== undefined) result.search = parts.search;
-  if (parts.hash !== undefined) result.hash = parts.hash;
-  return result;
-}
-// ---------------------------------------------------------------------------
-// Component compilation helpers
-// ---------------------------------------------------------------------------
-const COMPONENT_OPTIONS: Record<
-  string,
-  {
-    delimiter: string;
-  }
-> = {
-  protocol: { delimiter: '' },
-  username: { delimiter: '' },
-  password: { delimiter: '' },
-  hostname: { delimiter: '.' },
-  port: { delimiter: '' },
-  pathname: { delimiter: '/' },
-  search: { delimiter: '' },
-  hash: { delimiter: '' },
+const T_CHAR = 4;
+const T_ESCAPED_CHAR = 5;
+const T_OTHER_MODIFIER = 6;
+const T_ASTERISK = 7;
+const T_END = 8;
+const T_INVALID_CHAR = 9;
+
+const SPECIAL_SCHEMES = ['ftp', 'file', 'http', 'https', 'ws', 'wss'] as const;
+const SPECIAL_SCHEME_SET = new Set<string>(SPECIAL_SCHEMES);
+const DEFAULT_PORTS: Record<string, string> = {
+  ftp: '21',
+  http: '80',
+  https: '443',
+  ws: '80',
+  wss: '443',
 };
+
 const URL_PATTERN_COMPONENT_NAMES = new Set<string>([
   'protocol',
   'username',
@@ -1075,446 +153,1616 @@ const URL_PATTERN_COMPONENT_NAMES = new Set<string>([
   'search',
   'hash',
 ]);
-const SPECIAL_PROTOCOLS = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
-function _compileComponent(
-  patternStr: string | undefined,
-  options: {
-    delimiter: string;
-  },
-  component: URLPatternComponentName,
-  ignoreCase = false,
-): CompiledPattern {
-  const p = patternStr != null ? String(patternStr) : '*';
-  return _compilePattern(p, options, component, ignoreCase);
-}
-const BASE_URL_EARLIER_COMPONENTS: Record<URLPatternComponentName, URLPatternComponentName[]> = {
-  protocol: [],
-  username: [],
-  password: [],
-  hostname: ['protocol'],
-  port: ['protocol', 'hostname'],
-  pathname: ['protocol', 'hostname', 'port'],
-  search: ['protocol', 'hostname', 'port', 'pathname'],
-  hash: ['protocol', 'hostname', 'port', 'pathname', 'search'],
-};
-function _urlComponentValue(url: URL, component: URLPatternComponentName): string {
-  if (component === 'protocol') return url.protocol.replace(/:$/, '');
-  if (component === 'username') return url.username;
-  if (component === 'password') return url.password;
-  if (component === 'hostname') return _escapePatternLiteral(url.hostname);
-  if (component === 'port') return url.port;
-  if (component === 'pathname') return _escapePatternLiteral(url.pathname);
-  if (component === 'search') return _escapePatternLiteral(url.search.replace(/^\?/, ''));
-  return _escapePatternLiteral(url.hash.replace(/^#/, ''));
-}
-function _initHasComponent(init: URLPatternInit, component: URLPatternComponentName): boolean {
-  return _hasOwn(init, component) && init[component] !== undefined;
-}
-function _resolveURLPatternInitBaseURL(init: URLPatternInit): URLPatternInit {
-  if (init.baseURL == null) return init;
-  const base = new URL(String(init.baseURL));
-  const result: URLPatternInit = { ...init };
-  for (const component of URL_PATTERN_COMPONENT_NAMES) {
-    const name = component as URLPatternComponentName;
-    if (name === 'username' || name === 'password' || _initHasComponent(result, name)) {
-      continue;
-    }
-    if (BASE_URL_EARLIER_COMPONENTS[name].some((earlier) => _initHasComponent(init, earlier))) {
-      continue;
-    }
-    result[name] = _urlComponentValue(base, name);
-  }
-  return result;
-}
-function _extractInitComponents(init: URLPatternInit): URLComponentDict | null {
-  let resolved = init;
-  if (init.baseURL != null) {
-    try {
-      const base = new URL(String(init.baseURL));
-      resolved = {
-        protocol: base.protocol.replace(/:$/, ''),
-        username: base.username,
-        password: base.password,
-        hostname: base.hostname,
-        port: base.port,
-        pathname: base.pathname,
-        search: base.search.replace(/^\?/, ''),
-        hash: base.hash.replace(/^#/, ''),
-        ...init,
-      };
-    } catch (_) {
-      return null;
-    }
-  }
-  return {
-    protocol: resolved.protocol != null ? String(resolved.protocol).replace(/:$/, '') : '',
-    username:
-      resolved.username != null
-        ? _canonicalizeComponentText('username', String(resolved.username))
-        : '',
-    password:
-      resolved.password != null
-        ? _canonicalizeComponentText('password', String(resolved.password))
-        : '',
-    hostname: resolved.hostname != null ? _canonicalizeHostnameText(String(resolved.hostname)) : '',
-    port: resolved.port != null ? String(resolved.port) : '',
-    pathname:
-      resolved.pathname != null
-        ? _canonicalizeComponentText('pathname', String(resolved.pathname))
-        : '',
-    search:
-      resolved.search != null
-        ? _canonicalizeComponentText('search', String(resolved.search).replace(/^\?/, ''))
-        : '',
-    hash:
-      resolved.hash != null
-        ? _canonicalizeComponentText('hash', String(resolved.hash).replace(/^#/, ''))
-        : '',
-  };
-}
-function _ignoreCaseFromOptions(options: URLPatternOptions | undefined): boolean {
-  return options?.ignoreCase === true;
-}
+
+// JS IdentifierStart / IdentifierPart per WHATWG URLPattern §3.2.
+const RE_IDENT_START = /^[$_\p{ID_Start}]$/u;
+const RE_IDENT_CONTINUE = /^[$\u200C\u200D\p{ID_Continue}]$/u;
+
+// ---------------------------------------------------------------------------
+// Low-level string / code-point helpers
+// ---------------------------------------------------------------------------
+
 function _hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
+
+function _toUSVString(value: unknown): string {
+  const input = String(value);
+  const len = input.length;
+  let i = 0;
+  for (; i < len; i++) {
+    const c = input.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) break;
+  }
+  if (i === len) return input;
+  let out = input.slice(0, i);
+  for (; i < len; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const lo = input.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          out += input[i]! + input[i + 1]!;
+          i++;
+          continue;
+        }
+      }
+      out += '\ufffd';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\ufffd';
+    } else {
+      out += input[i]!;
+    }
+  }
+  return out;
+}
+
+function _isAscii(cp: number): boolean {
+  return cp >= 0 && cp <= 0x7f;
+}
+
+function _escapePatternString(str: string): string {
+  return str.replace(/[+*?:{}()\\]/g, '\\$&');
+}
+
+function _escapeRegexpString(str: string): string {
+  // SyntaxCharacters + '/' valid to escape in RegExp `v` mode.
+  return str.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+}
+
+function _stripTabsAndNewlines(str: string): string {
+  return str.replace(/[\t\n\r]/g, '');
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL Pattern §3.2 Tokenizer
+// ---------------------------------------------------------------------------
+
+function _tokenize(input: string, policy: 'strict' | 'lenient'): Token[] {
+  const tokens: Token[] = [];
+  const len = input.length;
+  let index = 0;
+
+  function readCP(pos: number): { cp: number; ch: string; next: number } {
+    const cp = input.codePointAt(pos)!;
+    const ch = cp > 0xffff ? input.slice(pos, pos + 2) : input[pos]!;
+    return { cp, ch, next: pos + ch.length };
+  }
+
+  function invalidChar(startIndex: number, ch: string, nextIndex: number): void {
+    if (policy === 'strict') {
+      throw new TypeError(`Invalid URLPattern syntax at index ${startIndex}`);
+    }
+    tokens.push({ type: T_INVALID_CHAR, index: startIndex, value: ch });
+    index = nextIndex;
+  }
+
+  while (index < len) {
+    const start = index;
+    const { ch, next } = readCP(index);
+
+    if (ch === '*') {
+      tokens.push({ type: T_ASTERISK, index: start, value: '*' });
+      index = next;
+      continue;
+    }
+
+    if (ch === '+' || ch === '?') {
+      tokens.push({ type: T_OTHER_MODIFIER, index: start, value: ch });
+      index = next;
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (next >= len) {
+        invalidChar(start, ch, next);
+        continue;
+      }
+      const escaped = readCP(next);
+      tokens.push({ type: T_ESCAPED_CHAR, index: start, value: escaped.ch });
+      index = escaped.next;
+      continue;
+    }
+
+    if (ch === '{') {
+      tokens.push({ type: T_OPEN, index: start, value: '{' });
+      index = next;
+      continue;
+    }
+
+    if (ch === '}') {
+      tokens.push({ type: T_CLOSE, index: start, value: '}' });
+      index = next;
+      continue;
+    }
+
+    if (ch === ':') {
+      let pos = next;
+      let name = '';
+      if (pos < len) {
+        const first = readCP(pos);
+        if (RE_IDENT_START.test(first.ch)) {
+          name += first.ch;
+          pos = first.next;
+          while (pos < len) {
+            const cur = readCP(pos);
+            if (!RE_IDENT_CONTINUE.test(cur.ch)) break;
+            name += cur.ch;
+            pos = cur.next;
+          }
+        }
+      }
+      if (name.length === 0) {
+        invalidChar(start, ch, next);
+        continue;
+      }
+      tokens.push({ type: T_NAME, index: start, value: name });
+      index = pos;
+      continue;
+    }
+
+    if (ch === '(') {
+      let depth = 1;
+      let pos = next;
+      let error = false;
+      const bodyStart = pos;
+
+      while (pos < len) {
+        const cur = readCP(pos);
+        if (!_isAscii(cur.cp)) {
+          error = true;
+          break;
+        }
+        // First char of regexp group cannot be '?' (would be non-capturing/lookahead).
+        if (pos === bodyStart && cur.ch === '?') {
+          error = true;
+          break;
+        }
+        if (cur.ch === '\\') {
+          if (cur.next >= len) {
+            error = true;
+            break;
+          }
+          const esc = readCP(cur.next);
+          if (!_isAscii(esc.cp)) {
+            error = true;
+            break;
+          }
+          pos = esc.next;
+          continue;
+        }
+        if (cur.ch === ')') {
+          depth--;
+          if (depth === 0) {
+            pos = cur.next;
+            break;
+          }
+          pos = cur.next;
+          continue;
+        }
+        if (cur.ch === '(') {
+          depth++;
+          if (cur.next >= len) {
+            error = true;
+            break;
+          }
+          // Per WHATWG URLPattern §3.2: nested groups MUST start with '(?'.
+          const afterOpen = input[cur.next]!;
+          if (afterOpen !== '?') {
+            error = true;
+            break;
+          }
+          pos = cur.next;
+          continue;
+        }
+        pos = cur.next;
+      }
+
+      if (error || depth !== 0) {
+        invalidChar(start, ch, next);
+        continue;
+      }
+
+      const body = input.slice(bodyStart, pos - 1);
+      if (body.length === 0) {
+        invalidChar(start, ch, next);
+        continue;
+      }
+
+      tokens.push({ type: T_REGEXP, index: start, value: body });
+      index = pos;
+      continue;
+    }
+
+    tokens.push({ type: T_CHAR, index: start, value: ch });
+    index = next;
+  }
+
+  tokens.push({ type: T_END, index: len, value: '' });
+  return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL Pattern §1.3 Component Canonicalization Callbacks
+// ---------------------------------------------------------------------------
+
+function _canonicalizeProtocol(value: string): string {
+  if (value === '') return '';
+  const stripped = _stripTabsAndNewlines(value);
+  if (stripped === '') return '';
+  // WHATWG §1.3: basic URL parse (value + ':') with scheme start state override.
+  const first = stripped.charCodeAt(0);
+  if (!((first >= 0x41 && first <= 0x5a) || (first >= 0x61 && first <= 0x7a))) {
+    throw new TypeError('URLPattern: invalid protocol');
+  }
+  let out = '';
+  for (let i = 0; i < stripped.length; i++) {
+    const c = stripped.charCodeAt(i);
+    if (c === 0x3a) break;
+    if (
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x2b ||
+      c === 0x2d ||
+      c === 0x2e
+    ) {
+      out += String.fromCharCode(c >= 0x41 && c <= 0x5a ? c | 32 : c);
+    } else {
+      throw new TypeError('URLPattern: invalid protocol');
+    }
+  }
+  return out;
+}
+
+function _canonicalizeUsername(value: string): string {
+  if (value === '') return '';
+  const d = new URL('http://dummy.test/');
+  d.username = value;
+  return d.username;
+}
+
+function _canonicalizePassword(value: string): string {
+  if (value === '') return '';
+  const d = new URL('http://dummy.test/');
+  d.password = value;
+  return d.password;
+}
+
+function _canonicalizeHostname(value: string): string {
+  if (value === '') return '';
+  const d1 = new URL('http://a.invalid/');
+  d1.hostname = value;
+  if (d1.hostname !== 'a.invalid') return d1.hostname;
+  const d2 = new URL('http://b.invalid/');
+  d2.hostname = value;
+  if (d2.hostname !== 'b.invalid') return d2.hostname;
+  throw new TypeError('URLPattern: invalid hostname');
+}
+
+function _canonicalizeIPv6Hostname(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (
+      (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x61 && c <= 0x66) ||
+      c === 0x5b ||
+      c === 0x5d ||
+      c === 0x3a
+    ) {
+      out += value[i]!;
+    } else if (c >= 0x41 && c <= 0x46) {
+      out += String.fromCharCode(c | 32);
+    } else {
+      throw new TypeError('URLPattern: invalid IPv6 hostname');
+    }
+  }
+  return out;
+}
+
+function _canonicalizePort(value: string, protocolValue?: string): string {
+  if (value === '') return '';
+  const stripped = _stripTabsAndNewlines(value);
+  if (stripped === '') return '';
+  let digits = '';
+  for (let i = 0; i < stripped.length; i++) {
+    const c = stripped.charCodeAt(i);
+    if (c >= 0x30 && c <= 0x39) digits += stripped[i]!;
+    else break;
+  }
+  if (digits.length === 0) {
+    throw new TypeError('URLPattern: invalid port');
+  }
+  const num = parseInt(digits, 10);
+  if (num > 65535) {
+    throw new TypeError('URLPattern: port out of range');
+  }
+  const normalized = String(num);
+  if (protocolValue !== undefined && DEFAULT_PORTS[protocolValue] === normalized) {
+    return '';
+  }
+  return normalized;
+}
+
+function _canonicalizePathname(value: string): string {
+  if (value === '') return '';
+  const leadingSlash = value.startsWith('/');
+  const modified = leadingSlash ? value : '/-' + value;
+  const d = new URL('http://dummy.test/');
+  d.pathname = modified;
+  const result = d.pathname;
+  return leadingSlash ? result : result.slice(2);
+}
+
+function _canonicalizeOpaquePathname(value: string): string {
+  if (value === '') return '';
+  // Prepend 'a' so leading '/' or '//' does not trigger authority parsing, and
+  // leading spaces are preserved; trailing spaces before EOF/delimiters follow
+  // WHATWG opaque path parsing.
+  const d = new URL('dummy:a' + value);
+  return d.pathname.slice(1);
+}
+
+function _canonicalizeSearch(value: string): string {
+  if (value === '') return '';
+  const d = new URL('dummy://dummy.test/');
+  d.search = '?' + value;
+  return d.search.length > 0 ? d.search.slice(1) : '';
+}
+
+function _canonicalizeHash(value: string): string {
+  if (value === '') return '';
+  const d = new URL('dummy://dummy.test/');
+  d.hash = '#' + value;
+  return d.hash.length > 0 ? d.hash.slice(1) : '';
+}
+
+function _hostnamePatternIsIPv6Address(input: string): boolean {
+  if (input.length < 2) return false;
+  if (input[0] === '[') return true;
+  if (input[0] === '{' && input[1] === '[') return true;
+  if (input[0] === '\\' && input[1] === '[') return true;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL Pattern §3.3 Pattern Parser, Compiler, and Pattern String Generator
+// ---------------------------------------------------------------------------
+
+function _generateSegmentWildcardRegexp(options: PatternOptions): string {
+  return options.delimiterCodePoint
+    ? `[^${_escapeRegexpString(options.delimiterCodePoint)}]+?`
+    : '.+?';
+}
+
+function _parsePatternString(
+  input: string,
+  options: PatternOptions,
+  encodingCallback: (value: string) => string,
+): PatternPart[] {
+  const tokens = _tokenize(input, 'strict');
+  const partList: PatternPart[] = [];
+  const segmentWildcardRegexp = _generateSegmentWildcardRegexp(options);
+  const flags = options.ignoreCase ? 'vi' : 'v';
+
+  let pendingFixedValue = '';
+  let nextNumericName = 0;
+  const seenNames = new Set<string>();
+  let index = 0;
+
+  function tryConsumeToken(type: number): Token | null {
+    const tok = tokens[index];
+    if (tok !== undefined && tok.type === type) {
+      index++;
+      return tok;
+    }
+    return null;
+  }
+
+  function tryConsumeModifier(): Token | null {
+    return tryConsumeToken(T_OTHER_MODIFIER) ?? tryConsumeToken(T_ASTERISK);
+  }
+
+  function tryConsumeRegexpOrWildcard(nameToken: Token | null): Token | null {
+    const tok = tryConsumeToken(T_REGEXP);
+    if (tok !== null) return tok;
+    if (nameToken === null) return tryConsumeToken(T_ASTERISK);
+    return null;
+  }
+
+  function consumeText(): string {
+    let result = '';
+    while (true) {
+      const tok = tryConsumeToken(T_CHAR) ?? tryConsumeToken(T_ESCAPED_CHAR);
+      if (tok === null) break;
+      result += tok.value;
+    }
+    return result;
+  }
+
+  function maybeAddPartFromPendingFixedValue(): void {
+    if (pendingFixedValue === '') return;
+    const encoded = encodingCallback(pendingFixedValue);
+    pendingFixedValue = '';
+    partList.push({
+      type: 'fixed-text',
+      value: encoded,
+      modifier: '',
+      name: '',
+      prefix: '',
+      suffix: '',
+    });
+  }
+
+  function addPart(
+    prefix: string,
+    nameToken: Token | null,
+    regexpOrWildcardToken: Token | null,
+    suffix: string,
+    modifierToken: Token | null,
+  ): void {
+    let modifier: PatternModifier = '';
+    if (modifierToken !== null) {
+      if (modifierToken.value === '?') modifier = '?';
+      else if (modifierToken.value === '*') modifier = '*';
+      else if (modifierToken.value === '+') modifier = '+';
+    }
+
+    if (nameToken === null && regexpOrWildcardToken === null && modifier === '') {
+      pendingFixedValue += prefix;
+      return;
+    }
+
+    maybeAddPartFromPendingFixedValue();
+
+    if (nameToken === null && regexpOrWildcardToken === null) {
+      if (prefix === '') return;
+      const encoded = encodingCallback(prefix);
+      partList.push({
+        type: 'fixed-text',
+        value: encoded,
+        modifier,
+        name: '',
+        prefix: '',
+        suffix: '',
+      });
+      return;
+    }
+
+    let regexpValue: string;
+    if (regexpOrWildcardToken === null) {
+      regexpValue = segmentWildcardRegexp;
+    } else if (regexpOrWildcardToken.type === T_ASTERISK) {
+      regexpValue = '.*';
+    } else {
+      regexpValue = regexpOrWildcardToken.value;
+    }
+
+    let type: PartType = 'regexp';
+    let value = regexpValue;
+    if (regexpValue === segmentWildcardRegexp) {
+      type = 'segment-wildcard';
+      value = '';
+    } else if (regexpValue === '.*') {
+      type = 'full-wildcard';
+      value = '';
+    } else {
+      // Validate each custom regexp group individually in `v` mode.
+      try {
+        new RegExp(`^${regexpValue}$`, flags);
+      } catch (_e) {
+        throw new TypeError(`URLPattern: invalid regular expression (${regexpValue})`);
+      }
+    }
+
+    let name = '';
+    if (nameToken !== null) {
+      name = nameToken.value;
+    } else if (regexpOrWildcardToken !== null) {
+      name = String(nextNumericName++);
+    }
+
+    if (seenNames.has(name)) {
+      throw new TypeError(`URLPattern: duplicate group name "${name}"`);
+    }
+    seenNames.add(name);
+
+    const encodedPrefix = prefix === '' ? '' : encodingCallback(prefix);
+    const encodedSuffix = suffix === '' ? '' : encodingCallback(suffix);
+
+    partList.push({
+      type,
+      value,
+      modifier,
+      name,
+      prefix: encodedPrefix,
+      suffix: encodedSuffix,
+    });
+  }
+
+  while (index < tokens.length) {
+    const charToken = tryConsumeToken(T_CHAR);
+    const nameToken = tryConsumeToken(T_NAME);
+    const regexpOrWildcardToken = tryConsumeRegexpOrWildcard(nameToken);
+
+    if (nameToken !== null || regexpOrWildcardToken !== null) {
+      let prefix = '';
+      if (charToken !== null) {
+        if (charToken.value !== options.prefixCodePoint) {
+          pendingFixedValue += charToken.value;
+        } else {
+          prefix = charToken.value;
+        }
+      }
+      maybeAddPartFromPendingFixedValue();
+      const modifierToken = tryConsumeModifier();
+      addPart(prefix, nameToken, regexpOrWildcardToken, '', modifierToken);
+      continue;
+    }
+
+    const fixedToken = charToken ?? tryConsumeToken(T_ESCAPED_CHAR);
+    if (fixedToken !== null) {
+      pendingFixedValue += fixedToken.value;
+      continue;
+    }
+
+    const openToken = tryConsumeToken(T_OPEN);
+    if (openToken !== null) {
+      const prefix = consumeText();
+      const innerName = tryConsumeToken(T_NAME);
+      const innerRegexpOrWildcard = tryConsumeRegexpOrWildcard(innerName);
+      const suffix = consumeText();
+      const closeToken = tryConsumeToken(T_CLOSE);
+      if (closeToken === null) {
+        throw new TypeError('URLPattern: unmatched "{"');
+      }
+      const modifierToken = tryConsumeModifier();
+      addPart(prefix, innerName, innerRegexpOrWildcard, suffix, modifierToken);
+      continue;
+    }
+
+    const endToken = tryConsumeToken(T_END);
+    if (endToken !== null) {
+      maybeAddPartFromPendingFixedValue();
+      break;
+    }
+
+    throw new TypeError(`URLPattern: unexpected token "${tokens[index]!.value}"`);
+  }
+
+  return partList;
+}
+
+function _generateRegexpAndNameList(
+  partList: readonly PatternPart[],
+  options: PatternOptions,
+): { regexp: RegExp; groupNames: string[]; hasRegExpGroups: boolean } {
+  const segmentWildcard = _generateSegmentWildcardRegexp(options);
+  const groupNames: string[] = [];
+  let hasRegExpGroups = false;
+  let result = '^';
+
+  for (const part of partList) {
+    if (part.type === 'fixed-text') {
+      const escaped = _escapeRegexpString(part.value);
+      result += part.modifier === '' ? escaped : `(?:${escaped})${part.modifier}`;
+      continue;
+    }
+
+    groupNames.push(part.name);
+    if (part.type === 'regexp') hasRegExpGroups = true;
+
+    const regexpValue =
+      part.type === 'segment-wildcard'
+        ? segmentWildcard
+        : part.type === 'full-wildcard'
+          ? '.*'
+          : part.value;
+
+    if (part.prefix === '' && part.suffix === '') {
+      if (part.modifier === '' || part.modifier === '?') {
+        result += `(${regexpValue})${part.modifier}`;
+      } else {
+        result += `((?:${regexpValue})${part.modifier})`;
+      }
+      continue;
+    }
+
+    const escapedPrefix = _escapeRegexpString(part.prefix);
+    const escapedSuffix = _escapeRegexpString(part.suffix);
+    if (part.modifier === '' || part.modifier === '?') {
+      result += `(?:${escapedPrefix}(${regexpValue})${escapedSuffix})${part.modifier}`;
+    } else {
+      result += `(?:${escapedPrefix}((?:${regexpValue})(?:${escapedSuffix}${escapedPrefix}(?:${regexpValue}))*)${escapedSuffix})${part.modifier === '*' ? '?' : ''}`;
+    }
+  }
+
+  result += '$';
+  const flags = options.ignoreCase ? 'vi' : 'v';
+  return {
+    regexp: new RegExp(result, flags),
+    groupNames,
+    hasRegExpGroups,
+  };
+}
+
+function _generatePatternString(partList: readonly PatternPart[], options: PatternOptions): string {
+  let result = '';
+  for (let i = 0; i < partList.length; i++) {
+    const part = partList[i]!;
+    const prevPart = i > 0 ? partList[i - 1]! : null;
+    const nextPart = i + 1 < partList.length ? partList[i + 1]! : null;
+
+    if (part.type === 'fixed-text') {
+      if (part.modifier === '') {
+        result += _escapePatternString(part.value);
+      } else {
+        result += `{${_escapePatternString(part.value)}}${part.modifier}`;
+      }
+      continue;
+    }
+
+    const customName = part.name !== '' && !/^\d+$/.test(part.name);
+    let needsGrouping =
+      part.suffix !== '' || (part.prefix !== '' && part.prefix !== options.prefixCodePoint);
+
+    if (
+      !needsGrouping &&
+      customName &&
+      part.type === 'segment-wildcard' &&
+      part.modifier === '' &&
+      nextPart !== null
+    ) {
+      if (nextPart.type === 'fixed-text' && nextPart.value.length > 0) {
+        const firstNextCp = nextPart.value.codePointAt(0)!;
+        const firstNextCh = firstNextCp > 0xffff ? nextPart.value.slice(0, 2) : nextPart.value[0]!;
+        if (RE_IDENT_CONTINUE.test(firstNextCh)) {
+          needsGrouping = true;
+        }
+      } else if (
+        nextPart.type !== 'fixed-text' &&
+        nextPart.prefix === '' &&
+        nextPart.suffix === '' &&
+        !(nextPart.name !== '' && !/^\d+$/.test(nextPart.name))
+      ) {
+        // Prevent a following unnamed group like `(.*)` or `(bar)` from
+        // attaching as a custom regexp to this `:name` segment wildcard.
+        needsGrouping = true;
+      }
+    }
+
+    if (
+      !needsGrouping &&
+      part.prefix === '' &&
+      prevPart !== null &&
+      prevPart.type === 'fixed-text' &&
+      prevPart.value.length > 0 &&
+      prevPart.value[prevPart.value.length - 1] === options.prefixCodePoint
+    ) {
+      needsGrouping = true;
+    }
+
+    if (needsGrouping) result += '{';
+    result += _escapePatternString(part.prefix);
+    if (customName) result += ':' + part.name;
+
+    if (part.type === 'regexp') {
+      result += `(${part.value})`;
+    } else if (part.type === 'segment-wildcard' && !customName) {
+      result += `(${_generateSegmentWildcardRegexp(options)})`;
+    } else if (part.type === 'full-wildcard') {
+      if (
+        !customName &&
+        (prevPart === null ||
+          prevPart.type === 'fixed-text' ||
+          prevPart.modifier !== '' ||
+          needsGrouping ||
+          part.prefix !== '')
+      ) {
+        result += '*';
+      } else {
+        result += '(.*)';
+      }
+    }
+
+    if (part.type === 'segment-wildcard' && customName && part.suffix !== '') {
+      const firstSufCp = part.suffix.codePointAt(0)!;
+      const firstSufCh = firstSufCp > 0xffff ? part.suffix.slice(0, 2) : part.suffix[0]!;
+      if (RE_IDENT_CONTINUE.test(firstSufCh)) {
+        result += '\\';
+      }
+    }
+
+    result += _escapePatternString(part.suffix);
+    if (needsGrouping) result += '}';
+    result += part.modifier;
+  }
+  return result;
+}
+
+function _compileComponent(
+  input: string | undefined,
+  encodingCallback: (value: string) => string,
+  options: PatternOptions,
+): CompiledComponent {
+  const patternStr = input ?? '*';
+  const parts = _parsePatternString(patternStr, options, encodingCallback);
+  const { regexp, groupNames, hasRegExpGroups } = _generateRegexpAndNameList(parts, options);
+  const pattern = _generatePatternString(parts, options);
+  return {
+    pattern,
+    regexp,
+    groupNames,
+    hasRegExpGroups,
+    parts,
+  };
+}
+
+function _protocolMatchesSpecialScheme(compiled: CompiledComponent): boolean {
+  for (const scheme of SPECIAL_SCHEMES) {
+    if (compiled.regexp.test(scheme)) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL Pattern §2.1 Constructor String Parser State Machine
+// ---------------------------------------------------------------------------
+
+const CSP_INIT = 0;
+const CSP_PROTOCOL = 1;
+const CSP_AUTHORITY = 2;
+const CSP_USERNAME = 3;
+const CSP_PASSWORD = 4;
+const CSP_HOSTNAME = 5;
+const CSP_PORT = 6;
+const CSP_PATHNAME = 7;
+const CSP_SEARCH = 8;
+const CSP_HASH = 9;
+const CSP_DONE = 10;
+
+function _parseConstructorString(input: string): URLPatternInit {
+  const tokens = _tokenize(input, 'lenient');
+  const result: URLPatternInit = {};
+
+  let state = CSP_INIT;
+  let tokenIndex = 0;
+  let tokenIncrement = 1;
+  let groupDepth = 0;
+  let hostnameIPv6BracketDepth = 0;
+  let protocolMatchesSpecialSchemeFlag = false;
+  let componentStart = 0;
+
+  function getSafeToken(idx: number): Token {
+    if (idx < tokens.length) return tokens[idx]!;
+    return tokens[tokens.length - 1]!;
+  }
+
+  function isNonSpecialPatternChar(idx: number, value: string): boolean {
+    const tok = getSafeToken(idx);
+    if (tok.value !== value) return false;
+    return tok.type === T_CHAR || tok.type === T_ESCAPED_CHAR || tok.type === T_INVALID_CHAR;
+  }
+
+  function isProtocolSuffix(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, ':');
+  }
+
+  function nextIsAuthoritySlashes(): boolean {
+    return (
+      isNonSpecialPatternChar(tokenIndex + 1, '/') && isNonSpecialPatternChar(tokenIndex + 2, '/')
+    );
+  }
+
+  function isIdentityTerminator(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, '@');
+  }
+
+  function isPathnameStart(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, '/');
+  }
+
+  function isSearchPrefix(): boolean {
+    if (isNonSpecialPatternChar(tokenIndex, '?')) return true;
+    const tok = getSafeToken(tokenIndex);
+    if (tok.value !== '?') return false;
+    const prevIdx = tokenIndex - 1;
+    if (prevIdx < 0) return true;
+    const prevTok = getSafeToken(prevIdx);
+    if (
+      prevTok.type === T_NAME ||
+      prevTok.type === T_REGEXP ||
+      prevTok.type === T_CLOSE ||
+      prevTok.type === T_ASTERISK
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function isHashPrefix(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, '#');
+  }
+
+  function isGroupOpen(): boolean {
+    return getSafeToken(tokenIndex).type === T_OPEN;
+  }
+
+  function isGroupClose(): boolean {
+    return getSafeToken(tokenIndex).type === T_CLOSE;
+  }
+
+  function isIPv6Open(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, '[');
+  }
+
+  function isIPv6Close(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, ']');
+  }
+
+  function isPasswordPrefix(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, ':');
+  }
+
+  function isPortPrefix(): boolean {
+    return isNonSpecialPatternChar(tokenIndex, ':');
+  }
+
+  function makeComponentString(): string {
+    const startToken = getSafeToken(componentStart);
+    const endToken = getSafeToken(tokenIndex);
+    return input.slice(startToken.index, endToken.index);
+  }
+
+  function computeProtocolMatchesSpecialSchemeFlag(): void {
+    const protocolString = makeComponentString();
+    const compiled = _compileComponent(protocolString, _canonicalizeProtocol, {
+      delimiterCodePoint: '',
+      prefixCodePoint: '',
+      ignoreCase: false,
+    });
+    protocolMatchesSpecialSchemeFlag = _protocolMatchesSpecialScheme(compiled);
+  }
+
+  function rewind(): void {
+    tokenIndex = componentStart;
+    tokenIncrement = 0;
+  }
+
+  function rewindAndSetState(newState: number): void {
+    rewind();
+    state = newState;
+  }
+
+  function changeState(newState: number, skip: number): void {
+    if (state !== CSP_INIT && state !== CSP_AUTHORITY && state !== CSP_DONE) {
+      const value = makeComponentString();
+      if (state === CSP_PROTOCOL) result.protocol = value;
+      else if (state === CSP_USERNAME) result.username = value;
+      else if (state === CSP_PASSWORD) result.password = value;
+      else if (state === CSP_HOSTNAME) result.hostname = value;
+      else if (state === CSP_PORT) result.port = value;
+      else if (state === CSP_PATHNAME) result.pathname = value;
+      else if (state === CSP_SEARCH) result.search = value;
+      else if (state === CSP_HASH) result.hash = value;
+    }
+
+    if (state !== CSP_INIT) {
+      if (
+        (state === CSP_PROTOCOL ||
+          state === CSP_AUTHORITY ||
+          state === CSP_USERNAME ||
+          state === CSP_PASSWORD) &&
+        (newState === CSP_PORT ||
+          newState === CSP_PATHNAME ||
+          newState === CSP_SEARCH ||
+          newState === CSP_HASH ||
+          newState === CSP_DONE)
+      ) {
+        if (result.hostname === undefined) result.hostname = '';
+      }
+
+      if (
+        (state === CSP_PROTOCOL ||
+          state === CSP_AUTHORITY ||
+          state === CSP_USERNAME ||
+          state === CSP_PASSWORD ||
+          state === CSP_HOSTNAME) &&
+        (newState === CSP_PATHNAME ||
+          newState === CSP_SEARCH ||
+          newState === CSP_HASH ||
+          newState === CSP_DONE)
+      ) {
+        if (result.port === undefined) result.port = '';
+      }
+
+      if (
+        (state === CSP_PROTOCOL ||
+          state === CSP_AUTHORITY ||
+          state === CSP_USERNAME ||
+          state === CSP_PASSWORD ||
+          state === CSP_HOSTNAME ||
+          state === CSP_PORT) &&
+        (newState === CSP_SEARCH || newState === CSP_HASH)
+      ) {
+        if (result.pathname === undefined) {
+          result.pathname = protocolMatchesSpecialSchemeFlag ? '/' : '';
+        }
+      }
+
+      if (
+        (state === CSP_PROTOCOL ||
+          state === CSP_AUTHORITY ||
+          state === CSP_USERNAME ||
+          state === CSP_PASSWORD ||
+          state === CSP_HOSTNAME ||
+          state === CSP_PORT ||
+          state === CSP_PATHNAME) &&
+        newState === CSP_HASH
+      ) {
+        if (result.search === undefined) result.search = '';
+      }
+    }
+
+    state = newState;
+    tokenIndex += skip;
+    componentStart = tokenIndex;
+    tokenIncrement = 0;
+  }
+
+  while (tokenIndex < tokens.length) {
+    tokenIncrement = 1;
+    const tok = tokens[tokenIndex]!;
+
+    if (tok.type === T_END) {
+      if (state === CSP_INIT) {
+        rewind();
+        if (isHashPrefix()) {
+          changeState(CSP_HASH, 1);
+        } else if (isSearchPrefix()) {
+          changeState(CSP_SEARCH, 1);
+        } else {
+          changeState(CSP_PATHNAME, 0);
+        }
+        continue;
+      }
+      if (state === CSP_AUTHORITY) {
+        rewindAndSetState(CSP_HOSTNAME);
+        continue;
+      }
+      changeState(CSP_DONE, 0);
+      break;
+    }
+
+    if (isGroupOpen()) {
+      groupDepth++;
+      tokenIndex += tokenIncrement;
+      continue;
+    }
+
+    if (groupDepth > 0) {
+      if (isGroupClose()) {
+        groupDepth--;
+      } else {
+        tokenIndex += tokenIncrement;
+        continue;
+      }
+    }
+
+    switch (state) {
+      case CSP_INIT: {
+        if (isProtocolSuffix()) {
+          rewindAndSetState(CSP_PROTOCOL);
+        }
+        break;
+      }
+
+      case CSP_PROTOCOL: {
+        if (isProtocolSuffix()) {
+          computeProtocolMatchesSpecialSchemeFlag();
+          let nextState = CSP_PATHNAME;
+          let skip = 1;
+          if (nextIsAuthoritySlashes()) {
+            nextState = CSP_AUTHORITY;
+            skip = 3;
+          } else if (protocolMatchesSpecialSchemeFlag) {
+            nextState = CSP_AUTHORITY;
+          }
+          changeState(nextState, skip);
+        }
+        break;
+      }
+
+      case CSP_AUTHORITY: {
+        if (isIdentityTerminator()) {
+          rewindAndSetState(CSP_USERNAME);
+        } else if (isPathnameStart() || isSearchPrefix() || isHashPrefix()) {
+          rewindAndSetState(CSP_HOSTNAME);
+        }
+        break;
+      }
+
+      case CSP_USERNAME: {
+        if (isPasswordPrefix()) {
+          changeState(CSP_PASSWORD, 1);
+        } else if (isIdentityTerminator()) {
+          changeState(CSP_HOSTNAME, 1);
+        }
+        break;
+      }
+
+      case CSP_PASSWORD: {
+        if (isIdentityTerminator()) {
+          changeState(CSP_HOSTNAME, 1);
+        }
+        break;
+      }
+
+      case CSP_HOSTNAME: {
+        if (isIPv6Open()) {
+          hostnameIPv6BracketDepth++;
+        } else if (isIPv6Close()) {
+          hostnameIPv6BracketDepth--;
+        } else if (isPortPrefix() && hostnameIPv6BracketDepth === 0) {
+          changeState(CSP_PORT, 1);
+        } else if (isPathnameStart()) {
+          changeState(CSP_PATHNAME, 0);
+        } else if (isSearchPrefix()) {
+          changeState(CSP_SEARCH, 1);
+        } else if (isHashPrefix()) {
+          changeState(CSP_HASH, 1);
+        }
+        break;
+      }
+
+      case CSP_PORT: {
+        if (isPathnameStart()) {
+          changeState(CSP_PATHNAME, 0);
+        } else if (isSearchPrefix()) {
+          changeState(CSP_SEARCH, 1);
+        } else if (isHashPrefix()) {
+          changeState(CSP_HASH, 1);
+        }
+        break;
+      }
+
+      case CSP_PATHNAME: {
+        if (isSearchPrefix()) {
+          changeState(CSP_SEARCH, 1);
+        } else if (isHashPrefix()) {
+          changeState(CSP_HASH, 1);
+        }
+        break;
+      }
+
+      case CSP_SEARCH: {
+        if (isHashPrefix()) {
+          changeState(CSP_HASH, 1);
+        }
+        break;
+      }
+
+      case CSP_HASH:
+        break;
+    }
+
+    tokenIndex += tokenIncrement;
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL Pattern §2.3 URLPatternInit Processing
+// ---------------------------------------------------------------------------
+
+function _processBaseURLString(input: string, type: 'pattern' | 'url'): string {
+  return type === 'pattern' ? _escapePatternString(input) : input;
+}
+
+function _processProtocolForInit(value: string, type: 'pattern' | 'url'): string {
+  let stripped = value.endsWith(':') ? value.slice(0, -1) : value;
+  if (type === 'pattern') return stripped;
+  return _canonicalizeProtocol(stripped);
+}
+
+function _processUsernameForInit(value: string, type: 'pattern' | 'url'): string {
+  if (type === 'pattern') return value;
+  return _canonicalizeUsername(value);
+}
+
+function _processPasswordForInit(value: string, type: 'pattern' | 'url'): string {
+  if (type === 'pattern') return value;
+  return _canonicalizePassword(value);
+}
+
+function _processHostnameForInit(value: string, type: 'pattern' | 'url'): string {
+  if (type === 'pattern') return value;
+  return _canonicalizeHostname(value);
+}
+
+function _processPortForInit(
+  value: string,
+  protocolValue: string | undefined,
+  type: 'pattern' | 'url',
+): string {
+  if (type === 'pattern') return value;
+  return _canonicalizePort(value, protocolValue);
+}
+
+function _processPathnameForInit(
+  value: string,
+  protocolValue: string | undefined,
+  type: 'pattern' | 'url',
+): string {
+  if (type === 'pattern') return value;
+  if (
+    protocolValue === undefined ||
+    protocolValue === '' ||
+    SPECIAL_SCHEME_SET.has(protocolValue)
+  ) {
+    return _canonicalizePathname(value);
+  }
+  return _canonicalizeOpaquePathname(value);
+}
+
+function _processSearchForInit(value: string, type: 'pattern' | 'url'): string {
+  const stripped = value.startsWith('?') ? value.slice(1) : value;
+  if (type === 'pattern') return stripped;
+  return _canonicalizeSearch(stripped);
+}
+
+function _processHashForInit(value: string, type: 'pattern' | 'url'): string {
+  const stripped = value.startsWith('#') ? value.slice(1) : value;
+  if (type === 'pattern') return stripped;
+  return _canonicalizeHash(stripped);
+}
+
+function _isAbsolutePathname(input: string, type: 'pattern' | 'url'): boolean {
+  if (input.length === 0) return false;
+  if (input[0] === '/') return true;
+  if (type === 'url') return false;
+  if (input.length < 2) return false;
+  if (input[0] === '\\' && input[1] === '/') return true;
+  if (input[0] === '{' && input[1] === '/') return true;
+  return false;
+}
+
+function _processURLPatternInit(
+  init: URLPatternInit,
+  type: 'pattern' | 'url',
+  defaults: Partial<URLPatternInit>,
+): URLPatternInit {
+  const result: URLPatternInit = { ...defaults };
+  let baseURL: URL | null = null;
+
+  if (init.baseURL !== undefined) {
+    baseURL = new URL(_toUSVString(init.baseURL));
+    if (init.protocol === undefined) {
+      result.protocol = _processBaseURLString(
+        baseURL.protocol.endsWith(':') ? baseURL.protocol.slice(0, -1) : baseURL.protocol,
+        type,
+      );
+    }
+    if (
+      type !== 'pattern' &&
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      init.username === undefined
+    ) {
+      result.username = _processBaseURLString(baseURL.username, type);
+    }
+    if (
+      type !== 'pattern' &&
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      init.username === undefined &&
+      init.password === undefined
+    ) {
+      result.password = _processBaseURLString(baseURL.password, type);
+    }
+    if (init.protocol === undefined && init.hostname === undefined) {
+      const baseHost = baseURL.hostname;
+      result.hostname = _processBaseURLString(baseHost, type);
+    }
+    if (init.protocol === undefined && init.hostname === undefined && init.port === undefined) {
+      result.port = baseURL.port;
+    }
+    if (
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      init.pathname === undefined
+    ) {
+      result.pathname = _processBaseURLString(baseURL.pathname, type);
+    }
+    if (
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      init.pathname === undefined &&
+      init.search === undefined
+    ) {
+      const baseSearch = baseURL.search.startsWith('?') ? baseURL.search.slice(1) : baseURL.search;
+      result.search = _processBaseURLString(baseSearch, type);
+    }
+    if (
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      init.pathname === undefined &&
+      init.search === undefined &&
+      init.hash === undefined
+    ) {
+      const baseHash = baseURL.hash.startsWith('#') ? baseURL.hash.slice(1) : baseURL.hash;
+      result.hash = _processBaseURLString(baseHash, type);
+    }
+  }
+
+  if (init.protocol !== undefined) {
+    result.protocol = _processProtocolForInit(_toUSVString(init.protocol), type);
+  }
+  if (init.username !== undefined) {
+    result.username = _processUsernameForInit(_toUSVString(init.username), type);
+  }
+  if (init.password !== undefined) {
+    result.password = _processPasswordForInit(_toUSVString(init.password), type);
+  }
+  if (init.hostname !== undefined) {
+    result.hostname = _processHostnameForInit(_toUSVString(init.hostname), type);
+  }
+
+  const resultProtocol = result.protocol;
+  if (init.port !== undefined) {
+    result.port = _processPortForInit(_toUSVString(init.port), resultProtocol, type);
+  }
+
+  if (init.pathname !== undefined) {
+    let pathname = _toUSVString(init.pathname);
+    if (
+      baseURL !== null &&
+      init.protocol === undefined &&
+      init.hostname === undefined &&
+      init.port === undefined &&
+      !_isAbsolutePathname(pathname, type)
+    ) {
+      const baseProto = baseURL.protocol.endsWith(':')
+        ? baseURL.protocol.slice(0, -1)
+        : baseURL.protocol;
+      // Only resolve relative pathnames against non-opaque base URLs.
+      if (SPECIAL_SCHEME_SET.has(baseProto) || baseURL.pathname.startsWith('/')) {
+        const basePath = _processBaseURLString(baseURL.pathname, type);
+        const slashIdx = basePath.lastIndexOf('/');
+        if (slashIdx >= 0) {
+          pathname = basePath.slice(0, slashIdx + 1) + pathname;
+        }
+      }
+    }
+    result.pathname = _processPathnameForInit(pathname, resultProtocol, type);
+  }
+
+  if (init.search !== undefined) {
+    result.search = _processSearchForInit(_toUSVString(init.search), type);
+  }
+  if (init.hash !== undefined) {
+    result.hash = _processHashForInit(_toUSVString(init.hash), type);
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// generate() and URLPattern.compareComponent() helpers
+// ---------------------------------------------------------------------------
+
 function _encodeGeneratedGroup(
   component: URLPatternComponentName,
   value: string,
-  protocolPattern: string,
+  protocolMatchesSpecial: boolean,
 ): string {
   if (component === 'pathname') {
     if (value.includes('/')) {
       throw new TypeError('URLPattern.generate: pathname groups cannot contain "/"');
     }
-    if (protocolPattern !== '*' && !SPECIAL_PROTOCOLS.has(protocolPattern.toLowerCase())) {
-      return value;
-    }
+    if (!protocolMatchesSpecial) return value;
     return encodeURIComponent(value);
   }
   return value;
 }
-function _canonicalizeGeneratedComponent(
+
+function _generateFromComponent(
+  compiled: CompiledComponent,
   component: URLPatternComponentName,
-  value: string,
+  groups: Record<string, unknown>,
+  protocolMatchesSpecial: boolean,
 ): string {
-  if (component !== 'hostname' || value === '*') return value;
-  try {
-    return new URL(`http://${value}/`).hostname;
-  } catch (_) {
-    throw new TypeError('URLPattern.generate: generated hostname is invalid');
+  let output = '';
+  for (const part of compiled.parts) {
+    if (part.modifier !== '') {
+      throw new TypeError('URLPattern.generate: group modifiers are not supported');
+    }
+    if (part.type === 'fixed-text') {
+      output += part.value;
+      continue;
+    }
+    if (part.type === 'segment-wildcard' && part.name !== '' && !/^\d+$/.test(part.name)) {
+      if (!_hasOwn(groups, part.name)) {
+        throw new TypeError(`URLPattern.generate: missing group "${part.name}"`);
+      }
+      output +=
+        part.prefix +
+        _encodeGeneratedGroup(component, String(groups[part.name]), protocolMatchesSpecial) +
+        part.suffix;
+      continue;
+    }
+    throw new TypeError('URLPattern.generate: unsupported pattern syntax');
   }
+  if (component === 'hostname' && output !== '*') {
+    return _canonicalizeHostname(output);
+  }
+  return output;
 }
-function _compareModifier(modifierA = '', modifierB = ''): number {
-  const ranks: Record<string, number> = {
-    '*': 0,
-    '?': 1,
-    '+': 2,
-    '': 3,
-  };
-  return Math.sign((ranks[modifierA] ?? 3) - (ranks[modifierB] ?? 3));
+
+function _compareModifierRank(mod: PatternModifier): number {
+  if (mod === '*') return 0;
+  if (mod === '?') return 1;
+  if (mod === '+') return 2;
+  return 3;
 }
-function _compareText(left: string, right: string): number {
+
+function _comparePartTypeRank(type: PartType): number {
+  if (type === 'full-wildcard') return 0;
+  if (type === 'segment-wildcard') return 1;
+  if (type === 'regexp') return 2;
+  return 3; // fixed-text
+}
+
+function _compareStrings(left: string, right: string): number {
   if (left === right) return 0;
   return left < right ? -1 : 1;
 }
-function _comparePartRank(part: URLPatternComparePart): number {
-  if (part.kind === 'wildcard') return 0;
-  if (part.kind === 'name') return 1;
-  if (part.kind === 'regexp') return 2;
-  if (part.kind === 'text') return 3;
-  return 3;
-}
-function _comparePartLists(left: URLPatternComparePart[], right: URLPatternComparePart[]): number {
-  const length = Math.min(left.length, right.length);
-  for (let i = 0; i < length; i++) {
-    const compared = _compareParts(left[i]!, right[i]!);
-    if (compared !== 0) return compared;
+
+function _compareSinglePart(left: PatternPart, right: PatternPart): number {
+  const typeDiff = Math.sign(_comparePartTypeRank(left.type) - _comparePartTypeRank(right.type));
+  if (typeDiff !== 0) return typeDiff;
+
+  const prefixDiff = _compareStrings(left.prefix, right.prefix);
+  if (prefixDiff !== 0) return prefixDiff;
+
+  if (left.type === 'fixed-text' || left.type === 'regexp') {
+    const valDiff = _compareStrings(left.value, right.value);
+    if (valDiff !== 0) return valDiff;
   }
-  if (left.length < right.length && right[left.length]!.kind !== 'text') return 1;
-  if (right.length < left.length && left[right.length]!.kind !== 'text') return -1;
-  return Math.sign(left.length - right.length);
+
+  const suffixDiff = _compareStrings(left.suffix, right.suffix);
+  if (suffixDiff !== 0) return suffixDiff;
+
+  return Math.sign(_compareModifierRank(left.modifier) - _compareModifierRank(right.modifier));
 }
-function _compareParts(left: URLPatternComparePart, right: URLPatternComparePart): number {
-  if (left.kind === 'group' || right.kind === 'group') {
-    const leftParts = left.kind === 'group' ? (left.parts ?? []) : [left];
-    const rightParts = right.kind === 'group' ? (right.parts ?? []) : [right];
-    const compared = _comparePartLists(leftParts, rightParts);
-    if (compared !== 0) return compared;
-    return _compareModifier(
-      left.kind === 'group' ? left.modifier : '',
-      right.kind === 'group' ? right.modifier : '',
-    );
-  }
-  const rankCompared = Math.sign(_comparePartRank(left) - _comparePartRank(right));
-  if (rankCompared !== 0) return rankCompared;
-  if (left.kind === 'text') {
-    const compared = _compareText(left.value ?? '', right.value ?? '');
-    if (compared !== 0) return compared;
-  } else if (left.kind === 'regexp') {
-    const compared = _compareText(left.value ?? '', right.value ?? '');
-    if (compared !== 0) return compared;
-  }
-  return _compareModifier(left.modifier, right.modifier);
-}
-function _parseCompareParts(
-  tokens: Token[],
-  start = 0,
-): {
-  parts: URLPatternComparePart[];
-  index: number;
-} {
-  const parts: URLPatternComparePart[] = [];
-  let i = start;
-  while (tokens[i]!.type !== T_END && tokens[i]!.type !== T_CLOSE) {
-    const token = tokens[i]!;
-    if (token.type === T_TEXT || token.type === T_ESCAPED) {
-      parts.push({
-        kind: 'text',
-        value: token.value ?? '',
-      });
-      i++;
-      continue;
-    }
-    if (token.type === T_NAME) {
-      i++;
-      if (tokens[i]!.type === T_PATTERN) {
-        const value = tokens[i]!.value ?? '';
-        i++;
-        const modifier =
-          tokens[i]!.type === T_MODIFIER || tokens[i]!.type === T_ASTERISK
-            ? (tokens[i]!.value ?? '*')
-            : '';
-        if (modifier) i++;
-        parts.push({
-          kind: 'regexp',
-          value,
-          modifier,
-        });
-        continue;
-      }
-      const modifier =
-        tokens[i]!.type === T_MODIFIER || tokens[i]!.type === T_ASTERISK
-          ? (tokens[i]!.value ?? '*')
-          : '';
-      if (modifier) i++;
-      parts.push({
-        kind: 'name',
-        modifier,
-      });
-      continue;
-    }
-    if (token.type === T_PATTERN) {
-      i++;
-      const modifier =
-        tokens[i]!.type === T_MODIFIER || tokens[i]!.type === T_ASTERISK
-          ? (tokens[i]!.value ?? '*')
-          : '';
-      if (modifier) i++;
-      parts.push({
-        kind: 'regexp',
-        value: token.value ?? '',
-        modifier,
-      });
-      continue;
-    }
-    if (token.type === T_ASTERISK) {
-      parts.push({ kind: 'wildcard' });
-      i++;
-      continue;
-    }
-    if (token.type === T_OPEN) {
-      const group = _parseCompareParts(tokens, i + 1);
-      i = group.index;
-      if (tokens[i]!.type === T_CLOSE) i++;
-      const modifier =
-        tokens[i]!.type === T_MODIFIER || tokens[i]!.type === T_ASTERISK
-          ? (tokens[i]!.value ?? '*')
-          : '';
-      if (modifier) {
-        i++;
-        parts.push({
-          kind: 'group',
-          modifier,
-          parts: group.parts,
-        });
+
+function _compareComponentParts(
+  leftParts: readonly PatternPart[],
+  rightParts: readonly PatternPart[],
+): number {
+  // Expand parts with non-empty prefix/suffix into comparable units when
+  // comparing fixed-text against prefixed parts so `/foo/bar` vs `/foo/:bar`
+  // compares segment by segment per the URLPattern compare proposal.
+  function normalizeForCompare(parts: readonly PatternPart[]): PatternPart[] {
+    const out: PatternPart[] = [];
+    for (const part of parts) {
+      if (
+        part.type !== 'fixed-text' &&
+        part.modifier === '' &&
+        (part.prefix !== '' || part.suffix !== '')
+      ) {
+        if (part.prefix !== '') {
+          out.push({
+            type: 'fixed-text',
+            value: part.prefix,
+            modifier: '',
+            name: '',
+            prefix: '',
+            suffix: '',
+          });
+        }
+        out.push({ ...part, prefix: '', suffix: '' });
+        if (part.suffix !== '') {
+          out.push({
+            type: 'fixed-text',
+            value: part.suffix,
+            modifier: '',
+            name: '',
+            prefix: '',
+            suffix: '',
+          });
+        }
       } else {
-        parts.push(...group.parts);
+        out.push(part);
+      }
+    }
+    // Merge adjacent unmodified fixed-text parts.
+    const merged: PatternPart[] = [];
+    for (const p of out) {
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        prev.type === 'fixed-text' &&
+        prev.modifier === '' &&
+        p.type === 'fixed-text' &&
+        p.modifier === ''
+      ) {
+        prev.value += p.value;
+      } else {
+        merged.push({ ...p });
+      }
+    }
+    return merged;
+  }
+
+  const left = normalizeForCompare(leftParts);
+  const right = normalizeForCompare(rightParts);
+
+  let i = 0;
+  let j = 0;
+  let lOff = 0;
+  let rOff = 0;
+
+  while (i < left.length && j < right.length) {
+    const lp = left[i]!;
+    const rp = right[j]!;
+
+    // Compare common prefix of two unmodified fixed-text parts so that
+    // `/foo/bar` vs `/foo/` + `:bar` compares `bar` against `:bar`.
+    if (
+      lp.type === 'fixed-text' &&
+      lp.modifier === '' &&
+      rp.type === 'fixed-text' &&
+      rp.modifier === ''
+    ) {
+      const lRem = lp.value.slice(lOff);
+      const rRem = rp.value.slice(rOff);
+      const minLen = Math.min(lRem.length, rRem.length);
+      for (let k = 0; k < minLen; k++) {
+        if (lRem[k] !== rRem[k]) return lRem[k]! < rRem[k]! ? -1 : 1;
+      }
+      if (lRem.length === rRem.length) {
+        i++;
+        j++;
+        lOff = 0;
+        rOff = 0;
+      } else if (lRem.length < rRem.length) {
+        i++;
+        lOff = 0;
+        rOff += minLen;
+      } else {
+        j++;
+        rOff = 0;
+        lOff += minLen;
       }
       continue;
     }
+
+    const effLeft = lOff > 0 ? { ...lp, value: lp.value.slice(lOff) } : lp;
+    const effRight = rOff > 0 ? { ...rp, value: rp.value.slice(rOff) } : rp;
+    const cmp = _compareSinglePart(effLeft, effRight);
+    if (cmp !== 0) return cmp;
     i++;
+    j++;
+    lOff = 0;
+    rOff = 0;
   }
-  return {
-    parts: _normalizeCompareParts(parts),
-    index: i,
-  };
-}
-function _normalizeCompareParts(parts: URLPatternComparePart[]): URLPatternComparePart[] {
-  const normalized: URLPatternComparePart[] = [];
-  for (const part of parts) {
-    if (part.kind === 'name' && part.modifier === '?' && normalized.length > 0) {
-      const previous = normalized[normalized.length - 1]!;
-      if (previous.kind === 'text' && previous.value !== undefined && previous.value.length > 0) {
-        const delimiter = previous.value[previous.value.length - 1]!;
-        previous.value = previous.value.slice(0, -1);
-        if (previous.value === '') normalized.pop();
-        normalized.push({
-          kind: 'group',
-          modifier: '?',
-          parts: [
-            {
-              kind: 'text',
-              value: delimiter,
-            },
-            { kind: 'name' },
-          ],
-        });
-        continue;
-      }
-    }
-    const previous = normalized[normalized.length - 1];
-    if (previous?.kind === 'text' && part.kind === 'text') {
-      previous.value = (previous.value ?? '') + (part.value ?? '');
-    } else {
-      normalized.push(part);
-    }
+
+  if (i === left.length && j === right.length) return 0;
+  if (i === left.length) {
+    const nextRight = right[j]!;
+    return nextRight.type === 'fixed-text' && nextRight.modifier === '' ? -1 : 1;
   }
-  return normalized;
+  const nextLeft = left[i]!;
+  return nextLeft.type === 'fixed-text' && nextLeft.modifier === '' ? 1 : -1;
 }
-function _generateComponent(
-  compiled: CompiledPattern,
-  component: URLPatternComponentName,
-  groups: Record<string, unknown>,
-  protocolPattern: string,
-): string {
-  const tokens = _tokenize(compiled.pattern);
-  let output = '';
-  let i = 0;
-  function appendUntilClose(): boolean {
-    while (tokens[i]!.type !== T_END) {
-      const tok = tokens[i]!;
-      if (tok.type === T_CLOSE) {
-        i++;
-        return true;
-      }
-      if (tok.type === T_TEXT || tok.type === T_ESCAPED) {
-        output += tok.value ?? '';
-        i++;
-        continue;
-      }
-      if (tok.type === T_NAME) {
-        const name = tok.value!;
-        if (!_hasOwn(groups, name)) {
-          throw new TypeError(`URLPattern.generate: missing group "${name}"`);
-        }
-        i++;
-        if (tokens[i]!.type === T_PATTERN) {
-          throw new TypeError('URLPattern.generate: regexp groups are not supported');
-        }
-        output += _encodeGeneratedGroup(component, String(groups[name]), protocolPattern);
-        continue;
-      }
-      if (tok.type === T_OPEN) {
-        i++;
-        appendUntilClose();
-        if (tokens[i]!.type === T_MODIFIER || tokens[i]!.type === T_ASTERISK) {
-          throw new TypeError('URLPattern.generate: group modifiers are not supported');
-        }
-        continue;
-      }
-      throw new TypeError('URLPattern.generate: unsupported pattern syntax');
-    }
-    return false;
-  }
-  appendUntilClose();
-  return _canonicalizeGeneratedComponent(component, output);
-}
-function _compareComponentPattern(left: CompiledPattern, right: CompiledPattern): number {
-  const leftParts = _parseCompareParts(_tokenize(left.pattern)).parts;
-  const rightParts = _parseCompareParts(_tokenize(right.pattern)).parts;
-  return _comparePartLists(leftParts, rightParts);
-}
+
 // ---------------------------------------------------------------------------
-// Match a component: returns { input, groups } or null
+// Matching helpers
 // ---------------------------------------------------------------------------
+
 function _matchComponent(
-  compiled: CompiledPattern,
+  compiled: CompiledComponent,
   value: string,
 ): URLPatternComponentResult | null {
   const m = compiled.regexp.exec(value);
-  if (!m) return null;
+  if (m === null) return null;
   const groups: Record<string, string | undefined> = {};
-  for (let i = 0; i < compiled.keys.length; i++) {
-    const k = compiled.keys[i]!;
-    const v = m[i + 1];
-    groups[k.name] = v !== undefined ? v : undefined;
+  for (let i = 0; i < compiled.groupNames.length; i++) {
+    groups[compiled.groupNames[i]!] = m[i + 1];
   }
-  return {
-    input: value,
-    groups,
-  };
+  return { input: value, groups };
 }
-// ---------------------------------------------------------------------------
-// Resolve test/exec input → URL component dict
-// ---------------------------------------------------------------------------
-function _hasHref(input: unknown): input is {
-  href: string;
-} {
+
+function _isURLPatternInitObject(input: unknown): input is URLPatternInit {
+  return input !== null && typeof input === 'object';
+}
+
+function _hasHref(input: unknown): input is { href: string } {
   return (
-    input != null &&
+    input !== null &&
     typeof input === 'object' &&
-    typeof (
-      input as {
-        href?: string;
-      }
-    ).href === 'string'
+    typeof (input as { href?: unknown }).href === 'string'
   );
 }
-function _extractComponents(
-  input:
-    | string
-    | {
-        href: string;
-      }
-    | URLPatternInit,
+
+function _extractMatchComponents(
+  input: string | URLPatternInit | { href: string },
   baseURL?: string,
-): URLComponentDict | null {
-  if (typeof input === 'string' || _hasHref(input)) {
+): { components: URLComponentDict; inputs: Array<string | URLPatternInit> } | null {
+  if (_isURLPatternInitObject(input) && !_hasHref(input)) {
+    if (baseURL !== undefined) {
+      throw new TypeError('URLPattern: baseURL cannot be provided with an object input');
+    }
     try {
-      const href = typeof input === 'string' ? input : input.href;
-      const url = new URL(href, baseURL);
+      const processed = _processURLPatternInit(input, 'url', {
+        protocol: '',
+        username: '',
+        password: '',
+        hostname: '',
+        port: '',
+        pathname: '',
+        search: '',
+        hash: '',
+      });
       return {
-        protocol: url.protocol.replace(/:$/, ''),
+        components: {
+          protocol: processed.protocol ?? '',
+          username: processed.username ?? '',
+          password: processed.password ?? '',
+          hostname: processed.hostname ?? '',
+          port: processed.port ?? '',
+          pathname: processed.pathname ?? '',
+          search: processed.search ?? '',
+          hash: processed.hash ?? '',
+        },
+        inputs: [input],
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  const inputStr = _hasHref(input) ? input.href : _toUSVString(input);
+  const inputs: Array<string | URLPatternInit> =
+    baseURL !== undefined ? [inputStr, _toUSVString(baseURL)] : [inputStr];
+  try {
+    const url =
+      baseURL !== undefined ? new URL(inputStr, _toUSVString(baseURL)) : new URL(inputStr);
+    return {
+      components: {
+        protocol: url.protocol.endsWith(':') ? url.protocol.slice(0, -1) : url.protocol,
         username: url.username,
         password: url.password,
         hostname: url.hostname,
         port: url.port,
         pathname: url.pathname,
-        search: url.search.replace(/^\?/, ''),
-        hash: url.hash.replace(/^#/, ''),
-      };
-    } catch (_) {
-      return null;
-    }
+        search: url.search.startsWith('?') ? url.search.slice(1) : url.search,
+        hash: url.hash.startsWith('#') ? url.hash.slice(1) : url.hash,
+      },
+      inputs,
+    };
+  } catch (_e) {
+    return null;
   }
-  // URLPatternInit object
-  return _extractInitComponents(input as URLPatternInit);
 }
+
 // ---------------------------------------------------------------------------
 // URLPattern
 // ---------------------------------------------------------------------------
+
 /**
- * WHATWG URLPattern implementation for matching URLs by component.
+ * WHATWG `URLPattern` implementation for matching URLs by component.
  *
- * Patterns may be supplied as a URL-like string or as an object with per-part
- * patterns. Missing components default to the `*` wildcard, so
- * `new URLPattern({ pathname: '/users/:id' })` matches that path on any
- * protocol, host, and port. Installed on `globalThis` — no import is needed.
- *
- * Use `test()` for a boolean check, `exec()` to extract named groups,
- * `generate()` to build a component string back from a pattern, and the
- * static `compareComponent()` to sort patterns by routing precedence.
+ * Patterns may be supplied as a URL-like pattern string (with optional
+ * `baseURL`) or as a `URLPatternInit` dictionary. Installed on `globalThis`.
  *
  * ```ts no_run
  * const pattern = new URLPattern({ pathname: '/users/:id' });
@@ -1525,58 +1773,17 @@ function _extractComponents(
  * ```
  */
 export class URLPattern {
-  /**
-   * Compiled protocol component pattern.
-   *
-   * @internal
-   */
-  #protocol: CompiledPattern;
-  /**
-   * Compiled username component pattern.
-   *
-   * @internal
-   */
-  #username: CompiledPattern;
-  /**
-   * Compiled password component pattern.
-   *
-   * @internal
-   */
-  #password: CompiledPattern;
-  /**
-   * Compiled hostname component pattern (`.`-delimited named params).
-   *
-   * @internal
-   */
-  #hostname: CompiledPattern;
-  /**
-   * Compiled port component pattern.
-   *
-   * @internal
-   */
-  #port: CompiledPattern;
-  /**
-   * Compiled pathname component pattern (`/`-delimited named params).
-   *
-   * @internal
-   */
-  #pathname: CompiledPattern;
-  /**
-   * Compiled search component pattern.
-   *
-   * @internal
-   */
-  #search: CompiledPattern;
-  /**
-   * Compiled hash component pattern.
-   *
-   * @internal
-   */
-  #hash: CompiledPattern;
-  /**
-   * Look up the compiled pattern for a URL component by name.
-   */
-  #componentPattern(component: URLPatternComponentName): CompiledPattern {
+  #protocol: CompiledComponent;
+  #username: CompiledComponent;
+  #password: CompiledComponent;
+  #hostname: CompiledComponent;
+  #port: CompiledComponent;
+  #pathname: CompiledComponent;
+  #search: CompiledComponent;
+  #hash: CompiledComponent;
+  #protocolMatchesSpecial: boolean;
+
+  #componentPattern(component: URLPatternComponentName): CompiledComponent {
     if (component === 'protocol') return this.#protocol;
     if (component === 'username') return this.#username;
     if (component === 'password') return this.#password;
@@ -1586,30 +1793,10 @@ export class URLPattern {
     if (component === 'search') return this.#search;
     return this.#hash;
   }
+
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new URLPattern({ pathname: '/' })); // "[object URLPattern]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'URLPattern';
-  }
-  /**
-   * Create a URLPattern from string, component-object, or omitted input.
-   *
-   * String input is split into URL components while respecting pattern groups.
-   * `baseURL` supplies defaults for relative string patterns and component
-   * dictionaries. Object input uses the provided component patterns directly.
-   * Missing or `undefined` input creates an all-wildcard pattern. Pass
-   * `{ ignoreCase: true }` as the options object to match ASCII and Unicode
-   * letters without case sensitivity.
-   *
-   * Throws a `TypeError` if the input is neither a string nor an object, or
-   * if a component pattern fails to parse — unmatched `(`, an empty `()`
-   * group, a `:` with no valid parameter name, or an invalid literal
-   * hostname.
+   * Create a `URLPattern` from a pattern string (with optional `baseURL`),
+   * component dictionary, or omitted input.
    *
    * ```ts no_run
    * const pattern = new URLPattern('/files/:name', 'https://example.com', {
@@ -1619,75 +1806,115 @@ export class URLPattern {
    * ```
    */
   constructor(
-    input?: string | URLPatternInit,
+    input: string | URLPatternInit = {},
     baseURLOrOptions?: string | URLPatternOptions,
     options?: URLPatternOptions,
   ) {
-    let init: ParsedURLPatternInit | URLPatternInit;
     let baseURL: string | undefined;
-    let constructorOptions: URLPatternOptions | undefined;
+    let ctorOptions: URLPatternOptions | undefined;
+
     if (typeof baseURLOrOptions === 'string') {
-      baseURL = baseURLOrOptions;
-      constructorOptions = options;
-    } else {
-      constructorOptions = baseURLOrOptions;
-    }
-    const ignoreCase = _ignoreCaseFromOptions(constructorOptions);
-    if (input === undefined) {
-      init = {};
-    } else if (typeof input === 'string') {
-      init = _parsePatternInitString(input);
-      // Apply baseURL for relative patterns (only pathname present)
-      if (baseURL != null && init.protocol === undefined) {
-        try {
-          const base = new URL(String(baseURL));
-          if (init.protocol === undefined) init.protocol = base.protocol.replace(/:$/, '');
-          if (init.hostname === undefined) init.hostname = base.hostname;
-          if (init.port === undefined) init.port = base.port;
-          if (init.username === undefined) init.username = base.username;
-          if (init.password === undefined) init.password = base.password;
-        } catch (_) {}
+      baseURL = _toUSVString(baseURLOrOptions);
+      ctorOptions = options;
+    } else if (
+      baseURLOrOptions !== undefined &&
+      typeof baseURLOrOptions === 'object' &&
+      baseURLOrOptions !== null
+    ) {
+      ctorOptions = baseURLOrOptions;
+    } else if (baseURLOrOptions !== undefined) {
+      // WebIDL: second arg could be coerced to string when 3 args or primitive.
+      if (options !== undefined || typeof input === 'string') {
+        baseURL = _toUSVString(baseURLOrOptions);
+        ctorOptions = options;
+      } else {
+        throw new TypeError('URLPattern: invalid options argument');
       }
-    } else if (input != null && typeof input === 'object') {
-      init = _resolveURLPatternInitBaseURL(input);
+    }
+
+    const ignoreCase = Boolean(ctorOptions?.ignoreCase);
+    let init: URLPatternInit;
+
+    if (typeof input === 'string') {
+      init = _parseConstructorString(_toUSVString(input));
+      if (baseURL === undefined && init.protocol === undefined) {
+        throw new TypeError('URLPattern: relative pattern string requires a baseURL');
+      }
+      if (baseURL !== undefined) {
+        init.baseURL = baseURL;
+      }
+    } else if (_isURLPatternInitObject(input)) {
+      if (baseURL !== undefined) {
+        throw new TypeError(
+          'URLPattern: baseURL argument cannot be used with a URLPatternInit object',
+        );
+      }
+      init = input;
     } else {
       throw new TypeError('URLPattern: first argument must be a string or object');
     }
-    this.#protocol = _compileComponent(
-      init.protocol,
-      COMPONENT_OPTIONS.protocol!,
-      'protocol',
+
+    const processed = _processURLPatternInit(init, 'pattern', {});
+
+    // WHATWG URLPattern §1.2 step 16: clear default port when protocol is an
+    // exact special scheme string and port equals its default port string.
+    if (
+      processed.protocol !== undefined &&
+      processed.port !== undefined &&
+      DEFAULT_PORTS[processed.protocol] === processed.port
+    ) {
+      processed.port = '';
+    }
+
+    const defaultOpts: PatternOptions = {
+      delimiterCodePoint: '',
+      prefixCodePoint: '',
+      ignoreCase: false,
+    };
+    const defaultCaseOpts: PatternOptions = {
+      delimiterCodePoint: '',
+      prefixCodePoint: '',
       ignoreCase,
-    );
-    this.#username = _compileComponent(
-      init.username,
-      COMPONENT_OPTIONS.username!,
-      'username',
-      ignoreCase,
-    );
-    this.#password = _compileComponent(
-      init.password,
-      COMPONENT_OPTIONS.password!,
-      'password',
-      ignoreCase,
-    );
-    this.#hostname = _compileComponent(
-      init.hostname,
-      COMPONENT_OPTIONS.hostname!,
-      'hostname',
-      ignoreCase,
-    );
-    this.#port = _compileComponent(init.port, COMPONENT_OPTIONS.port!, 'port', ignoreCase);
-    this.#pathname = _compileComponent(
-      init.pathname,
-      COMPONENT_OPTIONS.pathname!,
-      'pathname',
-      ignoreCase,
-    );
-    this.#search = _compileComponent(init.search, COMPONENT_OPTIONS.search!, 'search', ignoreCase);
-    this.#hash = _compileComponent(init.hash, COMPONENT_OPTIONS.hash!, 'hash', ignoreCase);
+    };
+    const hostnameOpts: PatternOptions = {
+      delimiterCodePoint: '.',
+      prefixCodePoint: '.',
+      ignoreCase: false,
+    };
+
+    this.#protocol = _compileComponent(processed.protocol, _canonicalizeProtocol, defaultOpts);
+    this.#username = _compileComponent(processed.username, _canonicalizeUsername, defaultOpts);
+    this.#password = _compileComponent(processed.password, _canonicalizePassword, defaultOpts);
+
+    const hostnameInput = processed.hostname ?? '*';
+    const hostnameCallback = _hostnamePatternIsIPv6Address(hostnameInput)
+      ? _canonicalizeIPv6Hostname
+      : _canonicalizeHostname;
+    this.#hostname = _compileComponent(hostnameInput, hostnameCallback, hostnameOpts);
+
+    this.#port = _compileComponent(processed.port, (v) => _canonicalizePort(v), defaultOpts);
+
+    const isSpecial = _protocolMatchesSpecialScheme(this.#protocol);
+    this.#protocolMatchesSpecial = isSpecial;
+
+    if (isSpecial) {
+      this.#pathname = _compileComponent(processed.pathname, _canonicalizePathname, {
+        delimiterCodePoint: '/',
+        prefixCodePoint: '/',
+        ignoreCase,
+      });
+    } else {
+      this.#pathname = _compileComponent(
+        processed.pathname,
+        _canonicalizeOpaquePathname,
+        defaultCaseOpts,
+      );
+    }
+
+    this.#search = _compileComponent(processed.search, _canonicalizeSearch, defaultCaseOpts);
+    this.#hash = _compileComponent(processed.hash, _canonicalizeHash, defaultCaseOpts);
   }
-  // Pattern string accessors
+
   /**
    * Protocol pattern without the trailing colon.
    *
@@ -1695,9 +1922,10 @@ export class URLPattern {
    * new URLPattern({ protocol: 'https' }).protocol; // "https"
    * ```
    */
-  get protocol() {
+  get protocol(): string {
     return this.#protocol.pattern;
   }
+
   /**
    * Username pattern.
    *
@@ -1705,9 +1933,10 @@ export class URLPattern {
    * new URLPattern({ username: '*' }).username; // "*"
    * ```
    */
-  get username() {
+  get username(): string {
     return this.#username.pattern;
   }
+
   /**
    * Password pattern.
    *
@@ -1715,24 +1944,22 @@ export class URLPattern {
    * new URLPattern({ password: '*' }).password; // "*"
    * ```
    */
-  get password() {
+  get password(): string {
     return this.#password.pattern;
   }
+
   /**
    * Hostname pattern in canonical form.
-   *
-   * Hostname named parameters stop at "." by default. Literal hostnames are
-   * canonicalized through the URL parser, so Unicode labels read back as
-   * punycode.
    *
    * ```ts no_run
    * new URLPattern({ hostname: ':sub.example.com' }).hostname; // ":sub.example.com"
    * new URLPattern({ hostname: 'café.example' }).hostname;     // "xn--caf-dma.example"
    * ```
    */
-  get hostname() {
+  get hostname(): string {
     return this.#hostname.pattern;
   }
+
   /**
    * Port pattern.
    *
@@ -1740,22 +1967,21 @@ export class URLPattern {
    * new URLPattern({ port: '8080' }).port; // "8080"
    * ```
    */
-  get port() {
+  get port(): string {
     return this.#port.pattern;
   }
+
   /**
    * Pathname pattern in canonical form.
-   *
-   * Pathname named parameters stop at "/" by default. Literal text is
-   * percent-encoded, so `/café` reads back as `/caf%C3%A9`.
    *
    * ```ts no_run
    * new URLPattern({ pathname: '/users/:id' }).pathname; // "/users/:id"
    * ```
    */
-  get pathname() {
+  get pathname(): string {
     return this.#pathname.pattern;
   }
+
   /**
    * Search pattern without leading question mark.
    *
@@ -1763,9 +1989,10 @@ export class URLPattern {
    * new URLPattern({ search: 'q=:term' }).search; // "q=:term"
    * ```
    */
-  get search() {
+  get search(): string {
     return this.#search.pattern;
   }
+
   /**
    * Hash pattern without leading hash.
    *
@@ -1773,15 +2000,12 @@ export class URLPattern {
    * new URLPattern({ hash: 'top' }).hash; // "top"
    * ```
    */
-  get hash() {
+  get hash(): string {
     return this.#hash.pattern;
   }
+
   /**
    * True when any component contains an explicit regexp group.
-   *
-   * Both unnamed `(pattern)` groups and named params with a custom regexp
-   * (`:name(pattern)`) count. Plain `:name` params and `*` wildcards do not,
-   * even though they also compile to capturing groups internally.
    *
    * ```ts no_run
    * new URLPattern({ pathname: '/:id(\\d+)' }).hasRegExpGroups; // true
@@ -1789,9 +2013,6 @@ export class URLPattern {
    * ```
    */
   get hasRegExpGroups(): boolean {
-    // True when any component contains an explicit regexp group — either an
-    // inline `(pattern)` or a named param with a custom regexp `:name(pattern)`.
-    // Plain wildcards `*` and plain named params `:name` do not count.
     return (
       this.#protocol.hasRegExpGroups ||
       this.#username.hasRegExpGroups ||
@@ -1803,33 +2024,22 @@ export class URLPattern {
       this.#hash.hasRegExpGroups
     );
   }
+
   /**
    * Return true when input matches every URL component pattern.
-   *
-   * Invalid string or href inputs return false. Object inputs are interpreted as
-   * already-split URLPatternInit component values. When `input` is a relative
-   * URL string, the optional `baseURL` argument resolves it to an absolute URL
-   * before matching; an input that cannot be parsed against `baseURL` returns
-   * false rather than throwing.
    *
    * ```typescript no_run
    * const pattern = new URLPattern({ pathname: '/users/:id' });
    * pattern.test('https://example.com/users/42'); // true
    * ```
    */
-  test(
-    input:
-      | string
-      | {
-          href: string;
-        }
-      | URLPatternInit,
-    baseURL?: string,
-  ): boolean {
-    const components = _extractComponents(input, baseURL);
-    if (!components) return false;
+  test(input: string | { href: string } | URLPatternInit = {}, baseURL?: string): boolean {
+    const protocol = this.#protocol;
+    const extracted = _extractMatchComponents(input, baseURL);
+    if (extracted === null) return false;
+    const { components } = extracted;
     return (
-      this.#protocol.regexp.test(components.protocol) &&
+      protocol.regexp.test(components.protocol) &&
       this.#username.regexp.test(components.username) &&
       this.#password.regexp.test(components.password) &&
       this.#hostname.regexp.test(components.hostname) &&
@@ -1839,19 +2049,55 @@ export class URLPattern {
       this.#hash.regexp.test(components.hash)
     );
   }
+
+  /**
+   * Match input and return per-component inputs and capture groups.
+   *
+   * ```typescript no_run
+   * const pattern = new URLPattern({ pathname: '/users/:id' });
+   * const match = pattern.exec('https://example.com/users/42');
+   * match?.pathname.groups.id; // "42"
+   * ```
+   */
+  exec(
+    input: string | { href: string } | URLPatternInit = {},
+    baseURL?: string,
+  ): URLPatternResult | null {
+    const protocolPattern = this.#protocol;
+    const extracted = _extractMatchComponents(input, baseURL);
+    if (extracted === null) return null;
+    const { components, inputs } = extracted;
+    const protocol = _matchComponent(protocolPattern, components.protocol);
+    if (protocol === null) return null;
+    const username = _matchComponent(this.#username, components.username);
+    if (username === null) return null;
+    const password = _matchComponent(this.#password, components.password);
+    if (password === null) return null;
+    const hostname = _matchComponent(this.#hostname, components.hostname);
+    if (hostname === null) return null;
+    const port = _matchComponent(this.#port, components.port);
+    if (port === null) return null;
+    const pathname = _matchComponent(this.#pathname, components.pathname);
+    if (pathname === null) return null;
+    const search = _matchComponent(this.#search, components.search);
+    if (search === null) return null;
+    const hash = _matchComponent(this.#hash, components.hash);
+    if (hash === null) return null;
+    return {
+      inputs,
+      protocol,
+      username,
+      password,
+      hostname,
+      port,
+      pathname,
+      search,
+      hash,
+    };
+  }
+
   /**
    * Generate one URL component from literal text and simple named groups.
-   *
-   * The current support covers the common routing subset used by the WPT
-   * generation fixture: text tokens, escaped literals, and `:name` groups.
-   * Pathname group values are percent-encoded when the pattern's protocol is
-   * a special scheme (http, https, ws, wss, ftp, file) or a wildcard, and
-   * generated hostnames are canonicalized through the URL parser.
-   *
-   * Throws a `TypeError` for an invalid component name, a non-object `groups`
-   * argument, a `:name` group with no entry in `groups`, a pathname group
-   * value containing `/`, or a pattern using unsupported syntax — wildcards,
-   * regexp groups, and optional or repeated groups.
    *
    * ```ts no_run
    * new URLPattern({ pathname: '/users/:id' }).generate('pathname', { id: '42' });
@@ -1859,6 +2105,7 @@ export class URLPattern {
    * ```
    */
   generate(component: string, groups: Record<string, unknown> = {}): string {
+    const isSpecial = this.#protocolMatchesSpecial;
     if (!URL_PATTERN_COMPONENT_NAMES.has(component)) {
       throw new TypeError('URLPattern.generate: invalid component');
     }
@@ -1866,19 +2113,11 @@ export class URLPattern {
       throw new TypeError('URLPattern.generate: groups must be an object');
     }
     const name = component as URLPatternComponentName;
-    return _generateComponent(this.#componentPattern(name), name, groups, this.#protocol.pattern);
+    return _generateFromComponent(this.#componentPattern(name), name, groups, isSpecial);
   }
+
   /**
    * Compare two URLPattern component patterns for routing precedence.
-   *
-   * Returns a negative number when `left` sorts before `right`, positive when
-   * it sorts after, and `0` when the patterns are equivalent. Parameter names
-   * do not affect ordering. Literal text sorts above regexp groups, named
-   * groups, and wildcards; group modifiers sort as `*`, `?`, `+`, then no
-   * modifier.
-   *
-   * Throws a `TypeError` if `component` is not a URL component name or either
-   * argument is not a `URLPattern` instance.
    *
    * ```ts no_run
    * URLPattern.compareComponent(
@@ -1896,75 +2135,34 @@ export class URLPattern {
       throw new TypeError('URLPattern.compareComponent: arguments must be URLPattern instances');
     }
     const name = component as URLPatternComponentName;
-    return _compareComponentPattern(left.#componentPattern(name), right.#componentPattern(name));
-  }
-  /**
-   * Match input and return per-component inputs and capture groups.
-   *
-   * Returns null if parsing fails or any component does not match. A relative
-   * `input` string is resolved against the optional `baseURL` argument first.
-   * On a successful match the returned `inputs` array echoes the call shape —
-   * `[input]`, or `[input, baseURL]` when a base URL was supplied — and each
-   * component field carries the matched substring plus its named capture groups.
-   *
-   * ```typescript no_run
-   * const pattern = new URLPattern({ pathname: '/users/:id' });
-   * const match = pattern.exec('https://example.com/users/42');
-   * match?.pathname.groups.id; // "42"
-   * ```
-   */
-  exec(
-    input:
-      | string
-      | {
-          href: string;
-        }
-      | URLPatternInit,
-    baseURL?: string,
-  ): {
-    inputs: any[];
-    protocol: URLPatternComponentResult;
-    username: URLPatternComponentResult;
-    password: URLPatternComponentResult;
-    hostname: URLPatternComponentResult;
-    port: URLPatternComponentResult;
-    pathname: URLPatternComponentResult;
-    search: URLPatternComponentResult;
-    hash: URLPatternComponentResult;
-  } | null {
-    const components = _extractComponents(input, baseURL);
-    if (!components) return null;
-    const protocol = _matchComponent(this.#protocol, components.protocol);
-    const username = _matchComponent(this.#username, components.username);
-    const password = _matchComponent(this.#password, components.password);
-    const hostname = _matchComponent(this.#hostname, components.hostname);
-    const port = _matchComponent(this.#port, components.port);
-    const pathname = _matchComponent(this.#pathname, components.pathname);
-    const search = _matchComponent(this.#search, components.search);
-    const hash = _matchComponent(this.#hash, components.hash);
-    if (
-      !protocol ||
-      !username ||
-      !password ||
-      !hostname ||
-      !port ||
-      !pathname ||
-      !search ||
-      !hash
-    ) {
-      return null;
-    }
-    const inputs = baseURL != null ? [input, baseURL] : [input];
-    return {
-      inputs,
-      protocol,
-      username,
-      password,
-      hostname,
-      port,
-      pathname,
-      search,
-      hash,
-    };
+    return _compareComponentParts(
+      left.#componentPattern(name).parts,
+      right.#componentPattern(name).parts,
+    );
   }
 }
+
+patchWebIdlInterface(URLPattern, {
+  tag: 'URLPattern',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'protocol',
+    'username',
+    'password',
+    'hostname',
+    'port',
+    'pathname',
+    'search',
+    'hash',
+    'hasRegExpGroups',
+    'test',
+    'exec',
+    'generate',
+  ],
+  enumerableStaticMembers: ['compareComponent'],
+  memberLengths: {
+    test: 0,
+    exec: 0,
+    generate: 1,
+  },
+});
