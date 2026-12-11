@@ -960,14 +960,37 @@ export function sslIsInitFinished(ssl: object): boolean {
   return requireSsl().symbols.SSL_is_init_finished(ssl) === 1;
 }
 
-/** Set the SNI hostname and enable OpenSSL hostname verification on an `SSL*`. @internal */
+function isIpLiteral(hostname: string): boolean {
+  return /^[\d.]+$/.test(hostname) || hostname.includes(':');
+}
+
+/** Set the SNI hostname and enable OpenSSL hostname/IP verification on an `SSL*`. @internal */
 export function sslSetHostname(ssl: object, hostname: string): void {
-  const lib = requireSsl();
-  const isIpLiteral = /^[\d.]+$/.test(hostname) || hostname.includes(':');
-  if (!isIpLiteral) {
-    lib.symbols.SSL_ctrl(ssl, 55, 0, cstr(hostname));
+  if (hostname.length === 0 || /[\x00-\x1f\x7f]/.test(hostname)) {
+    throw new TypeError('Invalid TLS hostname');
   }
-  lib.symbols.SSL_set1_host(ssl, cstr(hostname));
+  const lib = requireSsl();
+  if (isIpLiteral(hostname)) {
+    const ip =
+      hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+    const param = lib.symbols.SSL_get0_param(ssl);
+    if (param === null) {
+      throw new Error('SSL_get0_param failed: ' + getErrorString());
+    }
+    const rc = lib.symbols.X509_VERIFY_PARAM_set1_ip_asc(param, cstr(ip));
+    if (rc !== 1) {
+      throw new Error('X509_VERIFY_PARAM_set1_ip_asc failed: ' + getErrorString());
+    }
+    return;
+  }
+  const sniRc = Number(lib.symbols.SSL_ctrl(ssl, 55, 0, cstr(hostname)));
+  if (sniRc !== 1) {
+    throw new Error('SSL_set_tlsext_host_name failed: ' + getErrorString());
+  }
+  const rc = lib.symbols.SSL_set1_host(ssl, cstr(hostname));
+  if (rc !== 1) {
+    throw new Error('SSL_set1_host failed: ' + getErrorString());
+  }
 }
 
 /** Perform a client TLS handshake step. @internal */

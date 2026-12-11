@@ -1338,12 +1338,33 @@ const subtle: SubtleCrypto = {
     const cipherAlg = _cipherAlgorithm(alg.name, keyBytes.byteLength);
     const iv = _toUint8Array(_requiredBufferSource(alg.iv, 'AES iv'));
     const aad = alg.additionalData ? _toUint8Array(alg.additionalData) : null;
+    let requestedTagBytes = 16;
+    if (cipherAlg.endsWith('-gcm')) {
+      if (iv.byteLength === 0) {
+        throw _webCryptoError('OperationError', 'AES-GCM: iv must not be empty');
+      }
+      const tagBits = alg.tagLength === undefined ? 128 : Number(alg.tagLength);
+      if (
+        tagBits !== 32 &&
+        tagBits !== 64 &&
+        tagBits !== 96 &&
+        tagBits !== 104 &&
+        tagBits !== 112 &&
+        tagBits !== 120 &&
+        tagBits !== 128
+      ) {
+        throw _webCryptoError(
+          'OperationError',
+          `AES-GCM: unsupported tagLength ${String(alg.tagLength)}`,
+        );
+      }
+      requestedTagBytes = tagBits / 8;
+    }
     const pt = _toUint8Array(data);
     const { ciphertext, tag } = openssl.cipherEncrypt(cipherAlg, keyBytes, iv, pt, aad);
     if (tag) {
       // AES-GCM: return ciphertext || tag concatenated.
       // The tag is truncated to the requested tagLength (default: 128 bits = 16 bytes).
-      const requestedTagBytes = (alg.tagLength ?? 128) / 8;
       const truncatedTag = tag.subarray(0, requestedTagBytes);
       const out = new Uint8Array(ciphertext.byteLength + truncatedTag.byteLength);
       out.set(ciphertext);
@@ -1401,8 +1422,26 @@ const subtle: SubtleCrypto = {
     const aad = alg.additionalData ? _toUint8Array(alg.additionalData) : null;
     let ciphertext, tag;
     if (cipherAlg.endsWith('-gcm')) {
-      // Web Crypto convention: encrypted data = ciphertext || 16-byte tag
-      const tagLength = (alg.tagLength ?? 128) / 8;
+      if (iv.byteLength === 0) {
+        throw _webCryptoError('OperationError', 'AES-GCM: iv must not be empty');
+      }
+      const tagBits = alg.tagLength === undefined ? 128 : Number(alg.tagLength);
+      if (
+        tagBits !== 32 &&
+        tagBits !== 64 &&
+        tagBits !== 96 &&
+        tagBits !== 104 &&
+        tagBits !== 112 &&
+        tagBits !== 120 &&
+        tagBits !== 128
+      ) {
+        throw _webCryptoError(
+          'OperationError',
+          `AES-GCM: unsupported tagLength ${String(alg.tagLength)}`,
+        );
+      }
+      // Web Crypto convention: encrypted data = ciphertext || tag
+      const tagLength = tagBits / 8;
       const buf = _toUint8Array(data);
       if (buf.byteLength < tagLength)
         throw _webCryptoError('OperationError', 'AES-GCM: data too short (no tag)');

@@ -113,20 +113,89 @@ describe('fino:email', () => {
     t.equal(decoded, '\0jörg\0пароль');
   });
 
-  it('creates DKIM signatures', async (t) => {
-    const header = await dkimSign('From: a@example.test\r\nSubject: Test\r\n\r\nhello\r\n', {
+  it('creates DKIM signatures covering listed headers and full multipart bodies', async (t) => {
+    const multipart = [
+      'From: Ada <ada@example.test>',
+      'Subject: Original Subject',
+      'X-Unsigned: one',
+      'Content-Type: multipart/alternative; boundary="b1"',
+      '',
+      '--b1',
+      'Content-Type: text/plain',
+      '',
+      'Part one text',
+      '--b1',
+      'Content-Type: text/html',
+      '',
+      '<p>Part two html</p>',
+      '--b1--',
+      '',
+    ].join('\r\n');
+    const opts = {
       domain: 'example.test',
       selector: 's1',
       privateKey: 'secret',
       headers: ['from', 'subject'],
       now: 123,
-    });
+    };
+    const extractTag = (header: string, tag: string): string => {
+      const match = new RegExp(`(?:^|;\\s*)${tag}=([^;]+)`).exec(header);
+      return match ? match[1]! : '';
+    };
+
+    const base = await dkimSign(multipart, opts);
     t.ok(
-      header.startsWith('DKIM-Signature: v=1; a=hmac-sha256; d=example.test; s=s1;'),
+      base.startsWith('DKIM-Signature: v=1; a=hmac-sha256; d=example.test; s=s1;'),
       'DKIM header is rendered',
     );
-    t.ok(header.includes('bh='), 'body hash is present');
-    t.ok(header.includes('b='), 'signature is present');
+    t.ok(extractTag(base, 'bh').length > 0, 'body hash is present');
+    t.ok(extractTag(base, 'b').length > 0, 'signature is present');
+
+    const mutatedFrom = await dkimSign(
+      multipart.replace('ada@example.test', 'eve@example.test'),
+      opts,
+    );
+    t.equal(
+      extractTag(mutatedFrom, 'bh'),
+      extractTag(base, 'bh'),
+      'header edit keeps bh unchanged',
+    );
+    t.notEqual(extractTag(mutatedFrom, 'b'), extractTag(base, 'b'), 'mutating From changes b=');
+
+    const mutatedSubject = await dkimSign(
+      multipart.replace('Original Subject', 'Tampered Subject'),
+      opts,
+    );
+    t.notEqual(
+      extractTag(mutatedSubject, 'b'),
+      extractTag(base, 'b'),
+      'mutating Subject changes b=',
+    );
+
+    const mutatedUnsigned = await dkimSign(
+      multipart.replace('X-Unsigned: one', 'X-Unsigned: two'),
+      opts,
+    );
+    t.equal(
+      extractTag(mutatedUnsigned, 'b'),
+      extractTag(base, 'b'),
+      'mutating unsigned header leaves b= unchanged',
+    );
+
+    const mutatedSecondPart = await dkimSign(
+      multipart.replace('<p>Part two html</p>', '<p>Tampered second part</p>'),
+      opts,
+    );
+    t.notEqual(
+      extractTag(mutatedSecondPart, 'bh'),
+      extractTag(base, 'bh'),
+      'mutating second MIME part after blank line changes bh=',
+    );
+    t.notEqual(
+      extractTag(mutatedSecondPart, 'b'),
+      extractTag(base, 'b'),
+      'mutating second MIME part changes b=',
+    );
   });
 
   it('generates unique cryptographic hex MIME boundaries', (t) => {

@@ -2,10 +2,13 @@ import { describe, it } from 'fino:test/test';
 import {
   createPkce,
   authorizationUrl,
+  discoverOAuthMetadata,
+  discoverOpenIdProvider,
   oauthLogin,
   oauthCallback,
   remoteJwks,
   verifyBearerJwt,
+  verifyIdToken,
 } from 'fino:security/oauth';
 import { Jwks, generateJwk } from 'fino:security/jwk';
 import { jwtSign } from 'fino:security/jwt';
@@ -85,6 +88,153 @@ describe('fino:security/oauth', () => {
         .getSetCookie()
         .some((value) => value.startsWith('fino_oauth=') && value.includes('Max-Age=0')),
       'transaction cookie is cleared',
+    );
+  });
+
+  it('preserves issuer path segments in discovery and rejects issuer mismatch', async (t) => {
+    const requested: string[] = [];
+    const mockFetch = (async (input: string | URL) => {
+      const href = typeof input === 'string' ? input : input.href;
+      requested.push(href);
+      return Response.json({
+        issuer: 'https://idp.example/tenants/a',
+        authorization_endpoint: 'https://idp.example/tenants/a/authorize',
+        token_endpoint: 'https://idp.example/tenants/a/token',
+      });
+    }) as unknown as typeof fetch;
+
+    const oauthMeta = await discoverOAuthMetadata('https://idp.example/tenants/a', {
+      fetch: mockFetch,
+    });
+    t.equal(
+      requested[0],
+      'https://idp.example/.well-known/oauth-authorization-server/tenants/a',
+      'RFC 8414 inserts well-known between host and issuer path',
+    );
+    t.equal(oauthMeta.issuer, 'https://idp.example/tenants/a');
+
+    const oidcMeta = await discoverOpenIdProvider('https://idp.example/tenants/a', {
+      fetch: mockFetch,
+    });
+    t.equal(
+      requested[1],
+      'https://idp.example/tenants/a/.well-known/openid-configuration',
+      'OIDC Discovery appends well-known after issuer path',
+    );
+    t.equal(oidcMeta.issuer, 'https://idp.example/tenants/a');
+
+    const mismatchedFetch = (async () =>
+      Response.json({ issuer: 'https://evil.example' })) as unknown as typeof fetch;
+    await t.rejects(
+      () => discoverOAuthMetadata('https://idp.example/tenants/a', { fetch: mismatchedFetch }),
+      /issuer mismatch/i,
+      'OAuth discovery rejects mismatched metadata.issuer',
+    );
+    await t.rejects(
+      () => discoverOpenIdProvider('https://idp.example/tenants/a', { fetch: mismatchedFetch }),
+      /issuer mismatch/i,
+      'OIDC discovery rejects mismatched metadata.issuer',
+    );
+  });
+
+  it('validates id_token nonce in oauthCallback and defaults Secure cookie for HTTPS', async (t) => {
+    const secret = '0123456789abcdef0123456789abcdef';
+    const provider = {
+      authorizationEndpoint: 'https://issuer.example/authorize',
+      tokenEndpoint: 'https://issuer.example/token',
+      clientId: 'client-1',
+      redirectUri: 'https://app.example/callback',
+    };
+    const login = oauthLogin({
+      provider,
+      secret,
+      state: 'state-1',
+      nonce: 'expected-nonce',
+      codeVerifier: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~',
+    });
+    const httpsRes = await login(new Request('https://app.example/login'));
+    const httpsCookie = httpsRes.headers
+      .getSetCookie()
+      .find((value) => value.startsWith('fino_oauth='))!;
+    t.ok(httpsCookie.includes('; Secure'), 'HTTPS login sets Secure on transaction cookie');
+
+    const httpLogin = oauthLogin({
+      provider: { ...provider, redirectUri: 'http://localhost:3000/callback' },
+      secret,
+      state: 'state-1',
+      nonce: 'expected-nonce',
+      codeVerifier: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~',
+    });
+    const httpRes = await httpLogin(new Request('http://localhost:3000/login'));
+    const httpCookie = httpRes.headers
+      .getSetCookie()
+      .find((value) => value.startsWith('fino_oauth='))!;
+    t.equal(httpCookie.includes('; Secure'), false, 'plain HTTP login omits Secure by default');
+
+    const key = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'id-1' });
+    const goodIdToken = await jwtSign({ sub: 'u1', nonce: 'expected-nonce' }, key, {
+      algorithm: 'HS256',
+      header: { kid: 'id-1' },
+    });
+    const badNonceIdToken = await jwtSign({ sub: 'u1', nonce: 'wrong-nonce' }, key, {
+      algorithm: 'HS256',
+      header: { kid: 'id-1' },
+    });
+    const missingNonceIdToken = await jwtSign({ sub: 'u1' }, key, {
+      algorithm: 'HS256',
+      header: { kid: 'id-1' },
+    });
+
+    const cookiePair = httpsCookie.split(';')[0]!;
+    for (const [label, idToken] of [
+      ['mismatched nonce', badNonceIdToken],
+      ['missing nonce', missingNonceIdToken],
+    ] as const) {
+      let calledOnSuccess = false;
+      const cb = oauthCallback({
+        provider,
+        secret,
+        fetch: async () => Response.json({ access_token: 'a1', id_token: idToken }),
+        onSuccess: () => {
+          calledOnSuccess = true;
+          return new Response('ok');
+        },
+      });
+      const res = await cb(
+        new Request('https://app.example/callback?code=c1&state=state-1', {
+          headers: { cookie: cookiePair },
+        }),
+      );
+      t.equal(res.status, 400, `oauthCallback rejects id_token with ${label}`);
+      t.equal(calledOnSuccess, false, `onSuccess not called for ${label}`);
+    }
+
+    const okCb = oauthCallback({
+      provider,
+      secret,
+      fetch: async () => Response.json({ access_token: 'a1', id_token: goodIdToken }),
+      onSuccess: () => new Response('ok'),
+    });
+    const okRes = await okCb(
+      new Request('https://app.example/callback?code=c1&state=state-1', {
+        headers: { cookie: cookiePair },
+      }),
+    );
+    t.equal(okRes.status, 200, 'oauthCallback accepts id_token with matching nonce');
+
+    const badStateRes = await okCb(
+      new Request('https://app.example/callback?code=c1&state=state-2', {
+        headers: { cookie: cookiePair },
+      }),
+    );
+    t.equal(badStateRes.status, 400, 'oauthCallback rejects mismatched state');
+
+    const verifiedId = await verifyIdToken(goodIdToken, key, { nonce: 'expected-nonce' });
+    t.equal(verifiedId.payload.sub, 'u1');
+    await t.rejects(
+      () => verifyIdToken(badNonceIdToken, key, { nonce: 'expected-nonce' }),
+      /nonce mismatch/i,
+      'verifyIdToken rejects mismatched nonce when expected nonce is supplied',
     );
   });
 

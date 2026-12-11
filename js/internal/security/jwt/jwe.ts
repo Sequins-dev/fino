@@ -67,8 +67,13 @@ async function importAesKey(bytes: Uint8Array, usages: KeyUsage[]): Promise<Cryp
   );
 }
 
+const SUPPORTED_JWE_ALGS = new Set<string>(['dir', 'RSA-OAEP', 'RSA-OAEP-256']);
+const SUPPORTED_JWE_ENCS = new Set<string>(['A128GCM', 'A256GCM']);
+
 function cekLength(enc: JweEncryption): number {
-  return enc === 'A128GCM' ? 16 : 32;
+  if (enc === 'A128GCM') return 16;
+  if (enc === 'A256GCM') return 32;
+  throw new Error(`Unsupported JWE encryption: ${String(enc)}`);
 }
 
 /**
@@ -84,6 +89,13 @@ export async function jwtEncrypt(
   key: JsonWebKeyLike,
   options: JwtEncryptOptions,
 ): Promise<string> {
+  if (!SUPPORTED_JWE_ALGS.has(options.algorithm)) {
+    throw new Error(`Unsupported JWE algorithm: ${String(options.algorithm)}`);
+  }
+  if (!SUPPORTED_JWE_ENCS.has(options.encryption)) {
+    throw new Error(`Unsupported JWE encryption: ${String(options.encryption)}`);
+  }
+  const expectedCekLen = cekLength(options.encryption);
   const header = {
     typ: 'JWT',
     alg: options.algorithm,
@@ -97,8 +109,11 @@ export async function jwtEncrypt(
     if (key.kty !== 'oct' || typeof key.k !== 'string')
       throw new Error('dir JWE requires an oct JWK');
     cek = base64urlDecode(key.k);
+    if (cek.byteLength !== expectedCekLen) {
+      throw new Error('JWE content encryption key length mismatch');
+    }
   } else {
-    cek = randomBytes(cekLength(options.encryption));
+    cek = randomBytes(expectedCekLen);
     const publicKey = await Jwk.from({
       ...Jwk.from(key).toPublic(),
       alg: options.algorithm,
@@ -140,46 +155,68 @@ export async function jwtEncrypt(
 /**
  * Decrypt a compact JWE and return decoded header and JSON payload.
  *
- * Throws for malformed compact tokens, missing matching keys, CEK length
- * mismatches, AES-GCM authentication failures, and JSON decode failures. The
- * thrown error message is prefixed with `JWE decryption failed:` for inner
- * decryption errors.
+ * Throws for malformed compact tokens, unsupported algorithms/encryptions,
+ * missing matching keys, or cryptographic decryption failures. Inner key
+ * unwrapping and content decryption failures all throw a single opaque
+ * `JWE decryption failed` error using a constant-flow CEK fallback per
+ * RFC 7516 §11.4–§11.5 to avoid padding/length oracles.
  */
 export async function jwtDecrypt(token: string, keys: JwtKeyInput): Promise<JwtResult> {
   const parts = token.split('.');
   if (parts.length !== 5) throw new Error('Invalid compact JWE');
   const header = parseBase64urlJson(parts[0]!);
   rejectUnsupportedCrit(header);
-  const alg = String(header.alg ?? '') as JweAlgorithm;
-  const enc = String(header.enc ?? '') as JweEncryption;
+  const alg = typeof header.alg === 'string' ? header.alg : '';
+  if (!SUPPORTED_JWE_ALGS.has(alg)) throw new Error('Unsupported JWE algorithm');
+  const enc = typeof header.enc === 'string' ? header.enc : '';
+  if (!SUPPORTED_JWE_ENCS.has(enc)) throw new Error('Unsupported JWE encryption');
+  const expectedCekLen = cekLength(enc as JweEncryption);
   const key = keyFor(keys, header, alg, {
     use: 'enc',
     key_ops: ['decrypt'],
   });
   try {
-    let cek: Uint8Array;
-    if (alg === 'dir') {
-      if (key.kty !== 'oct' || typeof key.k !== 'string')
-        throw new Error('dir JWE requires an oct JWK');
-      cek = base64urlDecode(key.k);
-    } else {
-      const privateKey = await Jwk.from({
-        ...key,
-        alg,
-      }).toCryptoKey(['decrypt']);
-      cek = new Uint8Array(
-        (await crypto.subtle.decrypt(
-          { name: 'RSA-OAEP' },
-          privateKey,
-          base64urlDecode(parts[1]!) as BufferSource,
-        )) as ArrayBuffer,
-      );
-    }
-    if (cek.byteLength !== cekLength(enc))
-      throw new Error('JWE content encryption key length mismatch');
-    const aesKey = await importAesKey(cek, ['decrypt']);
+    const iv = base64urlDecode(parts[2]!);
     const ciphertext = base64urlDecode(parts[3]!);
     const tag = base64urlDecode(parts[4]!);
+    if (iv.byteLength !== 12 || tag.byteLength !== 16) {
+      throw new Error('JWE decryption failed');
+    }
+    let cek: Uint8Array;
+    let cekValid = false;
+    if (alg === 'dir') {
+      if (parts[1] !== '' || key.kty !== 'oct' || typeof key.k !== 'string') {
+        throw new Error('JWE decryption failed');
+      }
+      cek = base64urlDecode(key.k);
+      if (cek.byteLength !== expectedCekLen) {
+        throw new Error('JWE decryption failed');
+      }
+      cekValid = true;
+    } else {
+      const effectiveKey = key.alg === undefined ? Jwk.from({ ...key, alg }) : key;
+      const privateKey = await effectiveKey.toCryptoKey(['decrypt']);
+      // Constant-flow CEK fallback (RFC 7516 §11.4–§11.5): always proceed to
+      // AES-GCM decryption using a random CEK when RSA-OAEP unwrapping fails
+      // or yields a mismatched length, and emit one opaque failure error.
+      cek = randomBytes(expectedCekLen);
+      try {
+        const unwrapped = new Uint8Array(
+          (await crypto.subtle.decrypt(
+            { name: 'RSA-OAEP' },
+            privateKey,
+            base64urlDecode(parts[1]!) as BufferSource,
+          )) as ArrayBuffer,
+        );
+        if (unwrapped.byteLength === expectedCekLen) {
+          cek = unwrapped;
+          cekValid = true;
+        }
+      } catch {
+        // Keep random fallback CEK and continue to AES-GCM.
+      }
+    }
+    const aesKey = await importAesKey(cek, ['decrypt']);
     const encrypted = new Uint8Array(ciphertext.byteLength + tag.byteLength);
     encrypted.set(ciphertext);
     encrypted.set(tag, ciphertext.byteLength);
@@ -187,7 +224,7 @@ export async function jwtDecrypt(token: string, keys: JwtKeyInput): Promise<JwtR
       (await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
-          iv: base64urlDecode(parts[2]!) as BufferSource,
+          iv: iv as BufferSource,
           additionalData: toBytes(parts[0]!) as BufferSource,
           tagLength: 128,
         },
@@ -195,11 +232,16 @@ export async function jwtDecrypt(token: string, keys: JwtKeyInput): Promise<JwtR
         encrypted as BufferSource,
       )) as ArrayBuffer,
     );
+    if (!cekValid) throw new Error('JWE decryption failed');
+    const parsed = JSON.parse(utf8(plaintext));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JWE decryption failed');
+    }
     return {
       header,
-      payload: JSON.parse(utf8(plaintext)),
+      payload: parsed as Record<string, unknown>,
     };
-  } catch (err) {
-    throw new Error('JWE decryption failed: ' + (err instanceof Error ? err.message : String(err)));
+  } catch {
+    throw new Error('JWE decryption failed');
   }
 }

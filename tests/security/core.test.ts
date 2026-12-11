@@ -16,6 +16,7 @@ import {
   verifyCookie,
   verifyPassword,
 } from 'fino:security';
+import { encodeBase64Url, decodeBase64Url } from 'fino:bytes';
 import {
   issueToken as issueDirectToken,
   verifyToken as verifyDirectToken,
@@ -230,6 +231,39 @@ describe('fino:security core helpers', () => {
       /Invalid cookie SameSite attribute/,
       'sameSite CRLF injection is rejected',
     );
+    t.throws(
+      () => serializeCookie('sid', 'abc', { path: '/; HttpOnly' }),
+      /Invalid cookie Path attribute/,
+      'path semicolon attribute injection is rejected',
+    );
+    t.throws(
+      () => serializeCookie('sid', 'abc', { domain: 'example.com; Secure' }),
+      /Invalid cookie Domain attribute/,
+      'domain semicolon attribute injection is rejected',
+    );
+    t.throws(
+      () => serializeCookie('sid', 'abc', { path: '/\x00foo' }),
+      /Invalid cookie Path attribute/,
+      'path NUL control byte is rejected',
+    );
+    t.throws(
+      () => serializeCookie('sid', 'abc', { domain: 'example.com\x7f' }),
+      /Invalid cookie Domain attribute/,
+      'domain DEL control byte is rejected',
+    );
+  });
+  it('parses malformed percent-encoding safely into a null-prototype object', (t) => {
+    const parsed = parseCookieHeader('a=%E0%A4%A; toString=x; __proto__=polluted; ok=a%20b');
+    t.equal(Object.getPrototypeOf(parsed), null, 'parsed cookie map has null prototype');
+    t.equal(parsed.a, '%E0%A4%A', 'malformed percent sequence falls back to raw value');
+    t.equal(parsed.toString, 'x', 'toString cookie is stored as plain own property');
+    t.equal(parsed.ok, 'a b', 'valid percent-encoded cookie still decodes');
+    t.equal(({} as Record<string, unknown>).polluted, undefined, 'Object.prototype is untouched');
+
+    const emptyJar = new CookieJar(null);
+    t.equal(emptyJar.get('toString'), undefined, 'empty CookieJar does not inherit prototype keys');
+    t.equal(emptyJar.get('constructor'), undefined, 'empty CookieJar hides constructor');
+    t.equal(Object.getPrototypeOf(emptyJar.all()), null, 'CookieJar.all() has null prototype');
   });
   it('rejects invalid cookie expiration and browser policy attributes', (t) => {
     t.throws(
@@ -310,17 +344,61 @@ describe('fino:security core helpers', () => {
     });
     t.equal(cors['access-control-max-age'], '10', 'finite maxAge is floored before serialization');
   });
-  it('seals cookies and rejects tampering', (t) => {
-    const sealed = sealCookie('sensitive', '0123456789abcdef0123456789abcdef');
+  it('seals cookies and rejects tampering, truncated tags, and non-12-byte IVs', (t) => {
+    const secret = '0123456789abcdef0123456789abcdef';
+    const sealed = sealCookie('sensitive', secret);
+    t.equal(unsealCookie(sealed, secret), 'sensitive', 'sealed cookie round trips');
+    t.equal(unsealCookie(sealed.slice(0, -1) + 'x', secret), null, 'tampered cookie fails');
+
+    const [version, ivB64, ctB64, tagB64] = sealed.split('.') as [string, string, string, string];
+    const ivBytes = decodeBase64Url(ivB64, { strict: true });
+    const tagBytes = decodeBase64Url(tagB64, { strict: true });
+
+    // Truncated authentication tags (0, 1, 4, 8, 15 bytes) must all be rejected.
+    for (const len of [0, 1, 4, 8, 15]) {
+      const shortTag = encodeBase64Url(tagBytes.subarray(0, len));
+      t.equal(
+        unsealCookie(`${version}.${ivB64}.${ctB64}.${shortTag}`, secret),
+        null,
+        `truncated ${len}-byte GCM tag is rejected`,
+      );
+    }
+
+    // Even a full 1-byte brute-force forgery against a valid ciphertext must fail.
+    let forged = false;
+    for (let byte = 0; byte < 256; byte++) {
+      const guessTag = encodeBase64Url(new Uint8Array([byte]));
+      if (unsealCookie(`${version}.${ivB64}.${ctB64}.${guessTag}`, secret) !== null) {
+        forged = true;
+        break;
+      }
+    }
+    t.equal(forged, false, '1-byte tag forgery cannot succeed');
+
+    // Non-12-byte IVs (0, 8, 16 bytes) must be rejected.
+    for (const ivLen of [0, 8, 16]) {
+      const badIv = new Uint8Array(ivLen);
+      badIv.set(ivBytes.subarray(0, Math.min(ivLen, ivBytes.byteLength)));
+      t.equal(
+        unsealCookie(`${version}.${encodeBase64Url(badIv)}.${ctB64}.${tagB64}`, secret),
+        null,
+        `non-12-byte IV (${ivLen} bytes) is rejected`,
+      );
+    }
+  });
+  it('prevents cross-protocol replay between signCookie and issueToken under the same secret', (t) => {
+    const sharedSecret = 'shared-hmac-secret';
+    const cookie = signCookie(JSON.stringify({ sub: 'user-1', purpose: 'session' }), sharedSecret);
     t.equal(
-      unsealCookie(sealed, '0123456789abcdef0123456789abcdef'),
-      'sensitive',
-      'sealed cookie round trips',
-    );
-    t.equal(
-      unsealCookie(sealed.slice(0, -1) + 'x', '0123456789abcdef0123456789abcdef'),
+      verifyDirectToken(cookie, sharedSecret, { purpose: 'session' }),
       null,
-      'tampered cookie fails',
+      'signed cookie cannot verify as an opaque token',
+    );
+    const token = issueDirectToken({ sub: 'user-1' }, sharedSecret, { purpose: 'session' });
+    t.equal(
+      verifyCookie(token, sharedSecret),
+      null,
+      'signed opaque token cannot verify as a signed cookie',
     );
   });
 });

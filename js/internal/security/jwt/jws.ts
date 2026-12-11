@@ -114,10 +114,26 @@ export interface JwtResult {
   payload: Record<string, unknown>;
 }
 
-/** Reject any non-empty JOSE `crit` header since no critical extensions are supported. */
+const SUPPORTED_JWS_ALGS = new Set<string>([
+  'HS256',
+  'HS384',
+  'HS512',
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'ES512',
+]);
+
+const NUMERIC_DATE_CLAIMS = new Set(['exp', 'nbf', 'iat']);
+
+/** Reject any JOSE `crit` header (including empty `[]`, per RFC 7515 §4.1.11) since no critical extensions are supported. */
 export function rejectUnsupportedCrit(header: Record<string, unknown>): void {
   if (header.crit === undefined) return;
-  if (Array.isArray(header.crit) && header.crit.length === 0) return;
   throw new Error('Unsupported JOSE crit header');
 }
 
@@ -141,7 +157,14 @@ export function keyFor(
     if (!selected) throw new Error('No matching JWK found');
     return selected;
   }
-  return Jwk.from(input as JsonWebKeyLike);
+  const jwk = Jwk.from(input as JsonWebKeyLike);
+  if (purpose?.key_ops && jwk.key_ops !== undefined && !Array.isArray(jwk.key_ops)) {
+    throw new Error('JWK has invalid key_ops');
+  }
+  if (!jwk.matches({ alg, ...purpose })) {
+    throw new Error('JWK does not match required algorithm or key usage');
+  }
+  return jwk;
 }
 
 function signAlgorithm(alg: JwtAlgorithm): AlgorithmIdentifier | RsaPssParams | EcdsaParams {
@@ -216,25 +239,39 @@ function validateJwtHeader(
   }
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function validateClaims(payload: Record<string, unknown>, options: JwtVerifyOptions): void {
   const now = options.now ?? Math.floor(Date.now() / 1e3);
   const tolerance = options.clockTolerance ?? 0;
-  if (typeof payload.exp === 'number' && now > payload.exp + tolerance)
-    throw new Error('JWT expired');
-  if (typeof payload.nbf === 'number' && now + tolerance < payload.nbf)
-    throw new Error('JWT not active');
+  if (payload.exp !== undefined) {
+    if (!isFiniteNumber(payload.exp)) throw new Error('Invalid JWT exp claim');
+    if (now > payload.exp + tolerance) throw new Error('JWT expired');
+  }
+  if (payload.nbf !== undefined) {
+    if (!isFiniteNumber(payload.nbf)) throw new Error('Invalid JWT nbf claim');
+    if (now + tolerance < payload.nbf) throw new Error('JWT not active');
+  }
+  if (payload.iat !== undefined && !isFiniteNumber(payload.iat)) {
+    throw new Error('Invalid JWT iat claim');
+  }
   if (options.issuer !== undefined && payload.iss !== options.issuer)
     throw new Error('JWT issuer mismatch');
   if (options.subject !== undefined && payload.sub !== options.subject)
     throw new Error('JWT subject mismatch');
   for (const claim of options.requiredClaims ?? []) {
     if (payload[claim] === undefined) throw new Error(`JWT required claim missing: ${claim}`);
+    if (NUMERIC_DATE_CLAIMS.has(claim) && !isFiniteNumber(payload[claim])) {
+      throw new Error(`Invalid JWT ${claim} claim`);
+    }
   }
   const jwtIds = optionList(options.jwtId);
   if (jwtIds !== null && !jwtIds.includes(String(payload.jti ?? '')))
     throw new Error('JWT jti mismatch');
   if (options.maxTokenAge !== undefined) {
-    if (typeof payload.iat !== 'number') throw new Error('JWT iat required for maxTokenAge');
+    if (!isFiniteNumber(payload.iat)) throw new Error('JWT iat required for maxTokenAge');
     if (now > payload.iat + options.maxTokenAge + tolerance) throw new Error('JWT too old');
   }
   if (options.audience !== undefined) {
@@ -308,18 +345,16 @@ export async function jwtVerify(
   const header = parseBase64urlJson(parts[0]!);
   const payload = parseBase64urlJson(parts[1]!);
   rejectUnsupportedCrit(header);
-  const alg = String(header.alg ?? '');
-  if (!alg || alg === 'none') throw new Error('Unsupported JWT algorithm');
+  const alg = typeof header.alg === 'string' ? header.alg : '';
+  if (!SUPPORTED_JWS_ALGS.has(alg)) throw new Error('Unsupported JWT algorithm');
   validateJwtHeader(header, alg, options);
   const selectedKey = keyFor(keys, header, alg, {
     use: 'sig',
     key_ops: ['verify'],
   });
   const key = selectedKey.kty === 'oct' ? selectedKey : selectedKey.toPublic();
-  const cryptoKey = await Jwk.from({
-    ...key,
-    alg,
-  }).toCryptoKey(['verify']);
+  const effectiveKey = key.alg === undefined ? Jwk.from({ ...key, alg }) : key;
+  const cryptoKey = await effectiveKey.toCryptoKey(['verify']);
   const signature = base64urlDecode(parts[2]!);
   const ok = await crypto.subtle.verify(
     signAlgorithm(alg as JwtAlgorithm),

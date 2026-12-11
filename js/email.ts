@@ -1024,19 +1024,47 @@ export function smtpTransport(client: SmtpClient): EmailTransport {
   return client;
 }
 
+function parseMessageHeaders(headerSection: string): Array<{ name: string; value: string }> {
+  const unfolded: string[] = [];
+  for (const line of headerSection.split('\r\n')) {
+    if (line.length === 0) continue;
+    if ((line[0] === ' ' || line[0] === '\t') && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += `\r\n${line}`;
+    } else {
+      unfolded.push(line);
+    }
+  }
+  const parsed: Array<{ name: string; value: string }> = [];
+  for (const line of unfolded) {
+    const colon = line.indexOf(':');
+    if (colon === -1) continue;
+    parsed.push({
+      name: line.slice(0, colon).trim().toLowerCase(),
+      value: line.slice(colon + 1),
+    });
+  }
+  return parsed;
+}
+
+function canonicalizeDkimHeaderValue(value: string): string {
+  return value
+    .replace(/\r\n[ \t]+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
 /**
  * Create a `DKIM-Signature` header for a rendered message.
  *
- * Hashes the message body with SHA-256 to fill the `bh=` tag (base64url),
- * assembles the DKIM tag list
- * (`v=1; a=hmac-sha256; d=...; s=...; t=...; h=...; bh=...`), and signs that
- * tag list with HMAC-SHA256 keyed by `privateKey` to fill the `b=` tag (also
- * base64url). The hashed body is the text between the first blank line and
- * the next one (or the end of the message) — the full body of a simple
- * single-part message, but only the first block of a body that itself
- * contains blank lines, such as multipart output. `headers` populates the
- * `h=` tag naming the covered headers, and `now` overrides the `t=`
- * timestamp (seconds since the epoch) for deterministic output in tests.
+ * Splits the message on the first `\r\n\r\n` boundary so multipart bodies are
+ * hashed in full with SHA-256 to fill the `bh=` tag (base64url), extracts and
+ * canonicalizes the headers named in `options.headers` (bottom-up per RFC 6376
+ * §5.4.2 using relaxed header canonicalization), assembles the DKIM tag list
+ * (`v=1; a=hmac-sha256; d=...; s=...; t=...; h=...; bh=...`), and signs the
+ * canonicalized headers followed by `dkim-signature:<fields>` with HMAC-SHA256
+ * keyed by `privateKey` to fill the `b=` tag (also base64url). `now` overrides
+ * the `t=` timestamp (seconds since the epoch) for deterministic output in
+ * tests.
  *
  * Note the algorithm: `a=hmac-sha256` is a symmetric-key scheme, so the
  * signature can only be checked by a party that shares the key. That suits
@@ -1066,10 +1094,29 @@ export async function dkimSign(
     now?: number;
   },
 ): Promise<string> {
-  const [, body = ''] = message.split(/\r\n\r\n/);
+  const sep = message.indexOf('\r\n\r\n');
+  const headerSection = sep === -1 ? message : message.slice(0, sep);
+  const body = sep === -1 ? '' : message.slice(sep + 4);
+  const parsedHeaders = parseMessageHeaders(headerSection);
+  const used = new Uint8Array(parsedHeaders.length);
+  const normalizedHeaderNames = options.headers.map((h) => h.trim().toLowerCase());
+  const signedHeaders: string[] = [];
+  for (const target of normalizedHeaderNames) {
+    for (let i = parsedHeaders.length - 1; i >= 0; i--) {
+      if (used[i] === 0 && parsedHeaders[i]!.name === target) {
+        used[i] = 1;
+        signedHeaders.push(`${target}:${canonicalizeDkimHeaderValue(parsedHeaders[i]!.value)}`);
+        break;
+      }
+    }
+  }
   const bh = base64urlEncode(digest('sha-256', toBytes(body)));
-  const fields = `v=1; a=hmac-sha256; d=${options.domain}; s=${options.selector}; t=${options.now ?? Math.floor(Date.now() / 1000)}; h=${options.headers.join(':')}; bh=${bh}; b=`;
-  const sig = base64urlEncode(hmac('sha-256', toBytes(options.privateKey), toBytes(fields)));
+  const fields = `v=1; a=hmac-sha256; d=${options.domain}; s=${options.selector}; t=${options.now ?? Math.floor(Date.now() / 1000)}; h=${normalizedHeaderNames.join(':')}; bh=${bh}; b=`;
+  const signingInput =
+    signedHeaders.length > 0
+      ? `${signedHeaders.join('\r\n')}\r\ndkim-signature:${fields}`
+      : `dkim-signature:${fields}`;
+  const sig = base64urlEncode(hmac('sha-256', toBytes(options.privateKey), toBytes(signingInput)));
   return `DKIM-Signature: ${fields}${sig}`;
 }
 

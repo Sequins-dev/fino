@@ -178,9 +178,9 @@ export interface CookieOptions {
  */
 export function serializeCookie(name: string, value: string, options: CookieOptions = {}): string {
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) throw new Error('Invalid cookie name');
-  if (options.domain !== undefined && /[\r\n]/.test(options.domain))
+  if (options.domain !== undefined && /[;\x00-\x1f\x7f]/.test(options.domain))
     throw new Error('Invalid cookie Domain attribute');
-  if (options.path !== undefined && /[\r\n]/.test(options.path))
+  if (options.path !== undefined && /[;\x00-\x1f\x7f]/.test(options.path))
     throw new Error('Invalid cookie Path attribute');
   if (options.expires !== undefined && !Number.isFinite(options.expires.getTime()))
     throw new Error('Invalid cookie Expires attribute');
@@ -214,11 +214,12 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
   return parts.join('; ');
 }
 /**
- * Parse a `Cookie` request header into a plain object.
+ * Parse a `Cookie` request header into a null-prototype object.
  *
  * Malformed segments without `=` are skipped. Names are trimmed; values are
- * URI-decoded with `decodeURIComponent()`, so malformed percent escapes throw.
- * Later duplicate cookie names overwrite earlier values.
+ * URI-decoded with `decodeURIComponent()`, falling back to the raw value on
+ * malformed percent escapes instead of throwing `URIError`. Later duplicate
+ * cookie names overwrite earlier values.
  *
  * ```ts no_run
  * import { parseCookieHeader } from 'fino:security/cookie';
@@ -227,13 +228,20 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
  * ```
  */
 export function parseCookieHeader(header: string): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const part of header.split(';')) {
     const index = part.indexOf('=');
     if (index === -1) continue;
     const name = part.slice(0, index).trim();
-    const value = part.slice(index + 1).trim();
-    if (name.length > 0) out[name] = decodeURIComponent(value);
+    const rawValue = part.slice(index + 1).trim();
+    if (name.length === 0) continue;
+    let value = rawValue;
+    try {
+      value = decodeURIComponent(rawValue);
+    } catch {
+      // Keep the raw cookie value rather than letting malformed `%` escapes throw URIError.
+    }
+    out[name] = value;
   }
   return out;
 }
@@ -277,7 +285,7 @@ export class CookieJar {
    * ```
    */
   constructor(header: string | null) {
-    this.#values = header === null ? {} : parseCookieHeader(header);
+    this.#values = header === null ? Object.create(null) : parseCookieHeader(header);
   }
   /**
    * Read one cookie value from the current jar state.
@@ -300,7 +308,7 @@ export class CookieJar {
    * ```
    */
   all(): Record<string, string> {
-    return { ...this.#values };
+    return Object.assign(Object.create(null), this.#values);
   }
   /**
    * Queue a `Set-Cookie` header and update this jar's current value.
@@ -427,6 +435,7 @@ export function unsealCookie(sealed: string, secret: BufferLike): string | null 
     const iv = base64urlDecode(parts[1]!);
     const ciphertext = base64urlDecode(parts[2]!);
     const tag = base64urlDecode(parts[3]!);
+    if (iv.byteLength !== 12 || tag.byteLength !== 16) return null;
     return utf8(cipherDecrypt('aes-256-gcm', key, iv, ciphertext, tag));
   } catch {
     return null;
