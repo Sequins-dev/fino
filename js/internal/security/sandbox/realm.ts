@@ -124,7 +124,13 @@ function realmSeccompPlan(policy: RealmSandboxPolicy): SeccompPlan {
       rules: base.rules.filter((rule) => rule.action === 'allow' && !forbidden.has(rule.syscall)),
     };
   }
-  const rules = base.rules.filter((rule) => !forbidden.has(rule.syscall));
+  // A dedicated sandbox Realm thread initializes its own IoUringBackend ring
+  // before bootstrap installs seccomp. Keep `io_uring_setup` and
+  // `io_uring_register` denied so sandboxed code cannot create new rings, but
+  // leave `io_uring_enter` allowed so the thread's own event loop stays live.
+  const rules = base.rules.filter(
+    (rule) => !forbidden.has(rule.syscall) && rule.syscall !== 'io_uring_enter',
+  );
   for (const syscall of forbidden) {
     if (syscallNumber(syscall) !== undefined) rules.push({ syscall, action: 'errno' });
   }

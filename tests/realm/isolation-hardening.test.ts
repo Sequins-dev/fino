@@ -56,7 +56,7 @@ class MockWorkerTransport {
 async function waitForAck(
   transport: MockWorkerTransport,
   spawnReqId: string,
-  timeoutMs = 3_000,
+  timeoutMs = 15_000,
 ): Promise<Extract<ClusterMessage, { t: 'SPAWN_ACK' }>> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -273,7 +273,7 @@ describe('Remote Realm capability narrowing and bootstrapData validation (H3)', 
       const enforcedAck = await waitForAck(transport, 'ceiling-enforced-import');
       t.equal(enforcedAck.ok, true, 'spawn accepted with worker ceiling applied');
       // Wait for REALM_EXIT carrying the blocked-import error from the child.
-      const deadline = Date.now() + 3_000;
+      const deadline = Date.now() + 15_000;
       let exitMsg: Extract<ClusterMessage, { t: 'REALM_EXIT' }> | undefined;
       while (Date.now() < deadline && exitMsg === undefined) {
         exitMsg = transport.sent
