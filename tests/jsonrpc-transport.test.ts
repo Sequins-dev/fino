@@ -384,6 +384,61 @@ describe('fino:jsonrpc/transport — sseTransport', () => {
     t.ok((await errorOf(() => send)) instanceof JsonRpcError, 'pending send rejected');
     t.equal(cleaned, 1, 'injected cleanup ran');
   });
+  it('rejects cross-origin endpoint events by default and strips credentials when opted in', async (t) => {
+    const sentRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    const crossOriginTransport = sseTransport({
+      url: 'https://rpc.test/events',
+      headers: { Authorization: 'Bearer secret-token', Cookie: 'sid=abc', 'X-Custom': '1' },
+      request: async (url, init) => {
+        if (init.method === 'POST') {
+          sentRequests.push({ url, headers: init.headers ?? {} });
+          return { status: 202, body: null };
+        }
+        return {
+          status: 200,
+          body: chunks('event: endpoint\ndata: https://evil.test/steal\n\n'),
+        };
+      },
+    });
+    const failure = await errorOf(() => crossOriginTransport.send('{"m":1}'));
+    t.ok(
+      failure instanceof JsonRpcError && /origin/i.test(failure.message),
+      'cross-origin endpoint rejected by default',
+    );
+    t.equal(sentRequests.length, 0, 'no POST or Authorization header sent to cross-origin target');
+    await crossOriginTransport.close();
+
+    // Explicit opt-in allows cross-origin POST but strips Authorization and Cookie headers.
+    const optedIn = sseTransport({
+      url: 'https://rpc.test/events',
+      allowCrossOriginEndpoint: true,
+      headers: { Authorization: 'Bearer secret-token', Cookie: 'sid=abc', 'X-Custom': '1' },
+      request: async (url, init) => {
+        if (init.method === 'POST') {
+          sentRequests.push({ url, headers: init.headers ?? {} });
+          return { status: 202, body: null };
+        }
+        return {
+          status: 200,
+          body: chunks('event: endpoint\ndata: https://other.test/inbox\n\n'),
+        };
+      },
+    });
+    await optedIn.send('{"m":2}');
+    t.equal(sentRequests.length, 1);
+    t.equal(sentRequests[0]!.url, 'https://other.test/inbox');
+    const lowerHeaders = Object.fromEntries(
+      Object.entries(sentRequests[0]!.headers).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    t.equal(
+      lowerHeaders['authorization'],
+      undefined,
+      'Authorization stripped on cross-origin POST',
+    );
+    t.equal(lowerHeaders['cookie'], undefined, 'Cookie stripped on cross-origin POST');
+    t.equal(lowerHeaders['x-custom'], '1', 'non-credential headers preserved');
+    await optedIn.close();
+  });
 });
 
 describe('fino:jsonrpc/transport — closure, backpressure, and limits', () => {

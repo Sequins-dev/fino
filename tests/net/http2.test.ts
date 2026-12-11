@@ -23,12 +23,14 @@ import { Socket } from 'fino:net/socket';
 import { TlsSocket } from 'fino:net/tls';
 import * as loop from 'internal:runtime/loop';
 import {
+  H2ServerFrameValidator,
   _parseH2ContentLength,
   _parseH2StatusHeader,
 } from '../../js/internal/net/http/h2/server.ts';
 import {
   NGHTTP2_FRAME_TYPE_DATA,
   NGHTTP2_FRAME_TYPE_HEADERS,
+  sym as h2Sym,
 } from '../../js/internal/net/http/h2/bindings.ts';
 if (!h2Available && (globalThis as any).process?.env?.FINO_REQUIRE_H2 === '1') {
   throw new Error('FINO_REQUIRE_H2=1 but libnghttp2 is not available');
@@ -2788,5 +2790,100 @@ describe('Nghttp2Session — native lifetime', () => {
         ),
       /session closed/,
     );
+  });
+
+  it('evicts closed streams from H2ServerFrameValidator while preserving late-frame validation', (t) => {
+    const validator = new H2ServerFrameValidator(100, false);
+    const headerPayload = new Uint8Array(H2_GET_ROOT_LOCALHOST.subarray(9));
+    // Open and close 1,500 streams via both clean END_STREAM closure and RST_STREAM.
+    for (let i = 0; i < 1500; i++) {
+      const streamId = i * 2 + 1;
+      if (i % 2 === 0) {
+        validator.push(frame(1, 5, streamId, headerPayload));
+        validator.closeStream(streamId, false);
+      } else {
+        validator.push(frame(1, 4, streamId, headerPayload));
+        validator.push(rstStreamFrame(streamId, 0));
+      }
+    }
+    t.equal(validator.trackedStreamCount, 0, 'all closed streams evicted from active map');
+    t.ok(
+      validator.closedStreamCount <= 1024,
+      `recently-closed map stays bounded (${validator.closedStreamCount})`,
+    );
+    // Late DATA on an old evicted stream still triggers RST_STREAM(STREAM_CLOSED).
+    const lateData = validator.push(dataFrameFor(1, _enc.encode('x'), 1));
+    t.equal(lateData.actions.length, 1);
+    t.equal(lateData.actions[0]!.kind, 'rst');
+    t.equal(lateData.actions[0]!.errorCode, 5);
+    // Late HEADERS on a cleanly closed stream triggers GOAWAY(STREAM_CLOSED).
+    const lateHeaders = validator.push(frame(1, 5, 1, headerPayload));
+    t.equal(lateHeaders.actions.length, 1);
+    t.equal(lateHeaders.actions[0]!.kind, 'goaway');
+    t.equal(lateHeaders.actions[0]!.errorCode, 5);
+    // Late HEADERS on a recently RST_STREAM-closed stream triggers RST_STREAM(STREAM_CLOSED).
+    const recentResetId = 1499 * 2 + 1;
+    const lateResetHeaders = validator.push(frame(1, 5, recentResetId, headerPayload));
+    t.equal(lateResetHeaders.actions.length, 1);
+    t.equal(lateResetHeaders.actions[0]!.kind, 'rst');
+    t.equal(lateResetHeaders.actions[0]!.errorCode, 5);
+  });
+
+  it('cleans up native handles and avoids leaking callbacks when session init fails', (t) => {
+    if (!h2Available || h2Sym === null) return;
+    const origOptionNew = h2Sym.nghttp2_option_new;
+    const origOptionDel = h2Sym.nghttp2_option_del;
+    const origCbsDel = h2Sym.nghttp2_session_callbacks_del;
+    const origSetBeginHeaders = h2Sym.nghttp2_session_callbacks_set_on_begin_headers_callback;
+    const origClientNew = h2Sym.nghttp2_session_client_new2;
+    const s = h2Sym as Record<string, (...args: unknown[]) => unknown>;
+
+    let setBeginCalls = 0;
+    let optionDelCalls = 0;
+    let cbsDelCalls = 0;
+    s.nghttp2_session_callbacks_set_on_begin_headers_callback = (...args) => {
+      setBeginCalls++;
+      return (origSetBeginHeaders as (...a: unknown[]) => unknown)(...args);
+    };
+    s.nghttp2_option_del = (...args) => {
+      optionDelCalls++;
+      return (origOptionDel as (...a: unknown[]) => unknown)(...args);
+    };
+    s.nghttp2_session_callbacks_del = (...args) => {
+      cbsDelCalls++;
+      return (origCbsDel as (...a: unknown[]) => unknown)(...args);
+    };
+
+    try {
+      // 1. Failure in nghttp2_option_new happens before any FfiCallback is created.
+      s.nghttp2_option_new = () => -901;
+      t.throws(
+        () => (Nghttp2Session as any).createClient(callbacks()),
+        /nghttp2_option_new failed: -901/,
+        'option_new failure surfaces error',
+      );
+      t.equal(setBeginCalls, 0, 'no callbacks installed before nghttp2_option_new succeeds');
+      t.equal(cbsDelCalls, 1, 'callbacks struct freed on option_new failure');
+
+      // 2. Failure in nghttp2_session_client_new2 frees option/callbacks and closes installed FfiCallbacks.
+      s.nghttp2_option_new = origOptionNew as (...args: unknown[]) => unknown;
+      s.nghttp2_session_client_new2 = () => -901;
+      t.throws(
+        () => (Nghttp2Session as any).createClient(callbacks()),
+        /nghttp2_session_client_new2 failed: -901/,
+        'client_new2 failure surfaces error',
+      );
+      t.equal(setBeginCalls, 1, 'callbacks were installed prior to client_new2');
+      t.equal(optionDelCalls, 1, 'option handle freed on client_new2 failure');
+      t.equal(cbsDelCalls, 2, 'callbacks handle freed on client_new2 failure');
+    } finally {
+      s.nghttp2_option_new = origOptionNew as (...args: unknown[]) => unknown;
+      s.nghttp2_option_del = origOptionDel as (...args: unknown[]) => unknown;
+      s.nghttp2_session_callbacks_del = origCbsDel as (...args: unknown[]) => unknown;
+      s.nghttp2_session_callbacks_set_on_begin_headers_callback = origSetBeginHeaders as (
+        ...args: unknown[]
+      ) => unknown;
+      s.nghttp2_session_client_new2 = origClientNew as (...args: unknown[]) => unknown;
+    }
   });
 });

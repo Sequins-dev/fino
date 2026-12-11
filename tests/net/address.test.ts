@@ -32,7 +32,15 @@ describe('internal:net/address', () => {
     for (const ok of ['::', '::1', '[::1]', '2001:db8::1', 'fe80::1%en0', '::ffff:192.0.2.1']) {
       t.equal(isIpv6Literal(ok), true, ok);
     }
-    for (const bad of ['127.0.0.1', '1::2::3', 'gggg::1', 'localhost', '']) {
+    for (const bad of [
+      '127.0.0.1',
+      '1::2::3',
+      'gggg::1',
+      '1.2.3.4::1',
+      '1.2.3.4::',
+      'localhost',
+      '',
+    ]) {
       t.equal(isIpv6Literal(bad), false, bad);
     }
   });

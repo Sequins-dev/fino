@@ -297,8 +297,7 @@ function _readableByteStreamFromIterable(source: AsyncIterable<Uint8Array>): Rea
             ? new Uint8Array(next.value)
             : new Uint8Array(next.value);
         if (chunk.byteLength === 0) {
-          controller.close();
-          return;
+          continue;
         }
         controller.enqueue(chunk);
         return;

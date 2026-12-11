@@ -3,6 +3,7 @@ import { topic } from 'fino:context/topic';
 import {
   appendTrustedHeader,
   createCsrfToken,
+  isHttpsRequest,
   readRequestHeader,
   rejectCrossOrigin,
   serializeCsrfCookie,
@@ -41,10 +42,16 @@ describe('internal:ui/web/security', () => {
     t.equal(verifyRequestOrigin(sameOrigin), true);
     t.equal(rejectCrossOrigin(sameOrigin), null);
 
-    const noOrigin = requestWithUnsafeHeaders('https://app.example/action', {
+    const sameSite = requestWithUnsafeHeaders('https://app.example/action', {
+      'sec-fetch-site': 'same-site',
+      origin: 'https://sub.app.example',
+    });
+    t.equal(verifyRequestOrigin(sameSite), false, 'same-site is rejected for mutating actions');
+
+    const noneSite = requestWithUnsafeHeaders('https://app.example/action', {
       'sec-fetch-site': 'none',
     });
-    t.equal(verifyRequestOrigin(noOrigin), true);
+    t.equal(verifyRequestOrigin(noneSite), false, 'sec-fetch-site: none is rejected for actions');
 
     const crossSite = requestWithUnsafeHeaders('https://app.example/action', {
       'sec-fetch-site': 'cross-site',
@@ -76,6 +83,18 @@ describe('internal:ui/web/security', () => {
     t.ok(cookieHeader.includes('fi_csrf='));
     t.ok(cookieHeader.includes('HttpOnly'));
     t.ok(cookieHeader.includes('SameSite=Lax'));
+    t.ok(!cookieHeader.includes('Secure'), 'plain HTTP CSRF cookie omits Secure');
+
+    const secureCookie = serializeCsrfCookie(token, 'fi_csrf', { secure: true });
+    t.ok(secureCookie.includes('Secure'), 'HTTPS CSRF cookie sets Secure');
+    t.equal(isHttpsRequest(new Request('https://app.example/')), true);
+    t.equal(isHttpsRequest(new Request('http://app.example/')), false);
+    t.equal(
+      isHttpsRequest(
+        requestWithUnsafeHeaders('http://app.example/', { 'x-forwarded-proto': 'https' }),
+      ),
+      true,
+    );
 
     const validReq = requestWithUnsafeHeaders('https://app.example/action', {
       cookie: `fi_csrf=${token}`,

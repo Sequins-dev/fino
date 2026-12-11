@@ -207,7 +207,7 @@ export class RealmRelay {
   readonly #callbacks: RealmRelayCallbacks;
   #closed = false;
   #finalized = false;
-  readonly #pendingSends: Promise<void>[] = [];
+  readonly #pendingSends = new Set<Promise<void>>();
   #lastPortSeq = 0;
   #lastCallError: string | undefined;
 
@@ -265,14 +265,18 @@ export class RealmRelay {
   async start(): Promise<void> {
     let stepError: string | undefined;
     try {
-      while (!this.#closed) {
-        const source = await Promise.race([
-          readable(this.#wakeReadFd).then(() => 'message' as const),
-          readable(this.#completionFd).then(() => 'complete' as const),
-        ]);
-        if (this.#closed) break;
-        if (source === 'complete') break;
-        this.#drainOutbound();
+      if (!this.#closed) {
+        const completion = readable(this.#completionFd).then(() => 'complete' as const);
+        completion.catch(() => {});
+        while (!this.#closed) {
+          const source = await Promise.race([
+            readable(this.#wakeReadFd).then(() => 'message' as const),
+            completion,
+          ]);
+          if (this.#closed) break;
+          if (source === 'complete') break;
+          this.#drainOutbound();
+        }
       }
     } catch (err: unknown) {
       // cancel() withdrawing the relay's watches is not a Realm failure.
@@ -310,7 +314,13 @@ export class RealmRelay {
           payload: [header ?? encodeEnvelope(messageEnvelope()), ...parts],
           seq,
         });
-        if (sent instanceof Promise) this.#pendingSends.push(sent);
+        if (sent instanceof Promise) {
+          this.#pendingSends.add(sent);
+          const cleanup = () => {
+            this.#pendingSends.delete(sent);
+          };
+          sent.then(cleanup, cleanup);
+        }
       } catch (err: unknown) {
         clusterLog.error(`fino:cluster relay drain error: ${err}`, { error: err });
       }
@@ -342,7 +352,8 @@ export class RealmRelay {
             realmId: this.childPortId,
             lastPortSeq: this.#lastPortSeq,
           };
-    const pending = this.#pendingSends.splice(0);
+    const pending = [...this.#pendingSends];
+    this.#pendingSends.clear();
     if (!notify) return;
     Promise.allSettled(pending)
       .then(() => this.#callbacks.sendRealmExit(msg))

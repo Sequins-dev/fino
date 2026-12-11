@@ -448,6 +448,69 @@ describe('Wire protocol', () => {
     t.equal(parsed.answers[0]!.ttl, 300, 'TTL');
     t.deepEqual(Array.from(parsed.answers[0]!.rawData), [93, 184, 216, 34], 'raw RDATA preserved');
   });
+  it('_parseResponse — rejects domain-name RRs whose name exceeds rdlength', (t) => {
+    const qname = _encodeName('example.com');
+    const targetName = _encodeName('target.example.com');
+    const makeTruncatedRrPacket = (qtype: number, prefixBytes: number[]): Uint8Array => {
+      const fullRdata = new Uint8Array(prefixBytes.length + targetName.length);
+      fullRdata.set(prefixBytes, 0);
+      fullRdata.set(targetName, prefixBytes.length);
+      // Advertise rdlength shorter than fullRdata, while leaving the real bytes
+      // in the packet so _decodeName would read past rdataEnd without a check.
+      const claimedRdlength = prefixBytes.length + 3;
+      const totalLen = 12 + qname.length + 4 + qname.length + 10 + fullRdata.length;
+      const msg = new Uint8Array(totalLen);
+      const view = new DataView(msg.buffer);
+      view.setUint16(0, 0x1234, false);
+      view.setUint16(2, 0x8180, false);
+      view.setUint16(4, 1, false);
+      view.setUint16(6, 1, false);
+      let off = 12;
+      msg.set(qname, off);
+      off += qname.length;
+      view.setUint16(off, qtype, false);
+      off += 2;
+      view.setUint16(off, 1, false);
+      off += 2;
+      msg.set(qname, off);
+      off += qname.length;
+      view.setUint16(off, qtype, false);
+      off += 2;
+      view.setUint16(off, 1, false);
+      off += 2;
+      view.setUint32(off, 60, false);
+      off += 4;
+      view.setUint16(off, claimedRdlength, false);
+      off += 2;
+      msg.set(fullRdata, off);
+      return msg;
+    };
+    t.throws(
+      () => _parseResponse(makeTruncatedRrPacket(RECORD_TYPES.CNAME, [])),
+      /exceeds record data length/i,
+      'CNAME past rdataEnd rejected',
+    );
+    t.throws(
+      () => _parseResponse(makeTruncatedRrPacket(RECORD_TYPES.NS, [])),
+      /exceeds record data length/i,
+      'NS past rdataEnd rejected',
+    );
+    t.throws(
+      () => _parseResponse(makeTruncatedRrPacket(RECORD_TYPES.PTR, [])),
+      /exceeds record data length/i,
+      'PTR past rdataEnd rejected',
+    );
+    t.throws(
+      () => _parseResponse(makeTruncatedRrPacket(RECORD_TYPES.MX, [0, 10])),
+      /exceeds record data length/i,
+      'MX exchange past rdataEnd rejected',
+    );
+    t.throws(
+      () => _parseResponse(makeTruncatedRrPacket(RECORD_TYPES.SRV, [0, 10, 0, 5, 0, 80])),
+      /exceeds record data length/i,
+      'SRV target past rdataEnd rejected',
+    );
+  });
   it('_parseResponse — preserves class code and mDNS cache-flush bit', (t) => {
     const query = _buildQuery(0x1234, 'printer.local', RECORD_TYPES.A);
     const msg = buildDnsResponse(query, [

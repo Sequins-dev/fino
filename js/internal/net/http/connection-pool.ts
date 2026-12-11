@@ -195,31 +195,44 @@ export class ConnectionPool<C> {
       this.#pendingCancel.set(key, cancel);
       const connecting: Promise<C> = (async () => {
         const conn = await connect(cancel.signal);
-        if (cancel.signal.aborted) {
+        if (cancel.signal.aborted || this.#closed) {
           void this.#close(conn);
-          throw new Error('Connection pool was closed while connecting');
+          throw cancel.signal.aborted && cancel.signal.reason instanceof Error
+            ? cancel.signal.reason
+            : new Error('Connection pool was closed while connecting');
         }
         return conn;
       })();
-      pending = connecting;
-      this.#pending.set(key, connecting);
       // Registered before any waiter continuation, so the connection is pooled
-      // by the time waiters resume, even if every waiter has aborted.
-      connecting.then(
+      // (or closed if cancelled/evicted before the microtask ran) by the time
+      // waiters resume, even if every waiter has aborted.
+      const pendingPromise: Promise<C> = connecting.then(
         (conn) => {
-          if (this.#pending.get(key) === connecting) {
+          if (this.#pending.get(key) === pendingPromise) {
             this.#pending.delete(key);
             this.#pendingCancel.delete(key);
+          }
+          if (cancel.signal.aborted || this.#closed) {
+            void this.#close(conn);
+            throw cancel.signal.aborted && cancel.signal.reason instanceof Error
+              ? cancel.signal.reason
+              : new Error('Connection pool was closed while connecting');
           }
           this.add(key, conn);
+          return conn;
         },
-        () => {
-          if (this.#pending.get(key) === connecting) {
+        (err) => {
+          if (this.#pending.get(key) === pendingPromise) {
             this.#pending.delete(key);
             this.#pendingCancel.delete(key);
           }
+          throw err;
         },
       );
+      // Avoid unhandled rejection if all waiters abort before connecting settles.
+      pendingPromise.catch(() => {});
+      pending = pendingPromise;
+      this.#pending.set(key, pendingPromise);
     }
     const conn = await withAbort(() => pending, signal);
     return { conn, created };

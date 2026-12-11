@@ -319,13 +319,9 @@ function compareCaseIds(a: string, b: string): number {
   return a.localeCompare(b);
 }
 function passingCase(c: AutobahnCase): boolean {
-  const behaviorOk =
-    c.behavior === 'OK' || c.behavior === 'INFORMATIONAL' || c.behavior === 'NON-STRICT';
+  const behaviorOk = c.behavior === 'OK' || c.behavior === 'INFORMATIONAL';
   const closeOk =
-    c.behaviorClose === '' ||
-    c.behaviorClose === 'OK' ||
-    c.behaviorClose === 'INFORMATIONAL' ||
-    c.behaviorClose === 'NON-STRICT';
+    c.behaviorClose === '' || c.behaviorClose === 'OK' || c.behaviorClose === 'INFORMATIONAL';
   return behaviorOk && closeOk;
 }
 async function startEchoServer(): Promise<ReturnType<typeof serve>> {

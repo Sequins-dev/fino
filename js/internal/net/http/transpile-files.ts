@@ -31,6 +31,17 @@ interface ServeCacheEntry {
 export interface TranspileFilesOptions {
   /** URL path prefix to serve from. Defaults to `/`. */
   prefix?: string;
+  /**
+   * Treatment of paths with a segment starting with `.` (`/.env.ts`,
+   * `/.git/foo.ts`): `'ignore'` (default) falls through as if the file did
+   * not exist, `'deny'` answers `403`, and `'allow'` serves them.
+   */
+  dotfiles?: 'ignore' | 'deny' | 'allow';
+  /**
+   * Serve files reached through a symlink that resolves outside `root`
+   * (default `false`: such requests get `403`).
+   */
+  followSymlinks?: boolean;
 }
 
 function requestPath(req: { url: string; _trustedPath?: () => string | null }): string {
@@ -74,6 +85,8 @@ function isTypeScriptPath(path: string): boolean {
  */
 export function transpileFiles(root: string, opts: TranspileFilesOptions = {}): LayerMiddleware {
   const prefix = opts.prefix ?? '/';
+  const dotfiles = opts.dotfiles ?? 'ignore';
+  const followSymlinks = opts.followSymlinks ?? false;
   const cache = new Map<string, ServeCacheEntry>();
   const deps = async () => {
     const [{ DiskFileSystem }, { join, normalize }] = await Promise.all([
@@ -90,18 +103,39 @@ export function transpileFiles(root: string, opts: TranspileFilesOptions = {}): 
   return async (ctx, next) => {
     const pathname = requestPath(ctx.request);
     if (!pathname.startsWith(prefix)) return next();
-    const rawRelative = pathname.slice(prefix.length).replace(/^\/+/, '');
-    if (!isTypeScriptPath(rawRelative)) return next();
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(pathname.slice(prefix.length)).replace(/^\/+/, '');
+    } catch {
+      return responseOf('Bad Request', { status: 400 });
+    }
+    if (decoded.includes('\0')) return responseOf('Bad Request', { status: 400 });
+    if (!isTypeScriptPath(decoded)) return next();
     const { fs, join, normalize } = await (loaded ??= deps());
-    const decoded = decodeURIComponent(rawRelative);
     const normalized = normalize(decoded).toString();
-    if (normalized.startsWith('..') || normalized.includes('/../'))
+    if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
       return responseOf('Forbidden', { status: 403 });
-    const file = join(root, normalized).toString();
+    }
+    if (
+      dotfiles !== 'allow' &&
+      normalized.split('/').some((part) => part.startsWith('.') && part !== '.')
+    ) {
+      return dotfiles === 'deny' ? responseOf('Forbidden', { status: 403 }) : next();
+    }
+    let file = join(root, normalized).toString();
     let stat;
     try {
       stat = await fs.stat(file);
       if (!stat.isFile()) return next();
+      const real = await fs.realpath(file);
+      if (!followSymlinks) {
+        const realRoot = await fs.realpath(root);
+        const base = realRoot.endsWith('/') ? realRoot : `${realRoot}/`;
+        if (real !== realRoot && !real.startsWith(base)) {
+          return responseOf('Forbidden', { status: 403 });
+        }
+      }
+      file = real;
     } catch {
       return next();
     }
@@ -116,7 +150,7 @@ export function transpileFiles(root: string, opts: TranspileFilesOptions = {}): 
       const source = await handle.text();
       const result = transpileNative(source, {
         filename: file,
-        sourceType: file.endsWith('.tsx') ? 'tsx' : 'ts',
+        sourceType: normalized.endsWith('.tsx') ? 'tsx' : 'ts',
       }) as TranspileResult;
       if (!result.ok)
         return responseOf(result.errors.map((error) => error.message).join('\n'), {

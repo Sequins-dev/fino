@@ -34,6 +34,7 @@ import { CLIENT_HASH, CLIENT_SOURCE } from 'internal:ui/web/client';
 import {
   appendTrustedHeader,
   createCsrfToken,
+  isHttpsRequest,
   serializeCsrfCookie,
   verifyCsrfToken,
   verifyRequestOrigin,
@@ -553,7 +554,9 @@ class ServerView {
         tree,
       });
     }
-    currentRender.csrfCookies.push(serializeCsrfCookie(csrf));
+    currentRender.csrfCookies.push(
+      serializeCsrfCookie(csrf, 'fi_csrf', { secure: isHttpsRequest(ctx.request) }),
+    );
     return rendered;
   }
   /**
@@ -653,6 +656,31 @@ function portableError(status: number, code: string, recoverable: boolean): Resp
     status,
   );
 }
+async function readBoundedActionText(
+  request: { body: unknown },
+  maxBytes: number,
+): Promise<string | null> {
+  const body = request.body;
+  if (body === null) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const raw of body as AsyncIterable<Uint8Array | ArrayBuffer>) {
+    const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    total += u8.byteLength;
+    if (total > maxBytes) return null;
+    chunks.push(u8);
+  }
+  if (chunks.length === 0) return '';
+  const decoder = new TextDecoder();
+  if (chunks.length === 1) return decoder.decode(chunks[0]!);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return decoder.decode(out);
+}
 async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Response> {
   const isJson = (ctx.request.headers.get('content-type') ?? '')
     .toLowerCase()
@@ -673,9 +701,8 @@ async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Re
     const declared = Number(ctx.request.headers.get('content-length') ?? Number.NaN);
     if (Number.isFinite(declared) && declared > maxActionBytes)
       return portableError(413, 'action_too_large', false);
-    const encoded = await ctx.request.text();
-    if (new TextEncoder().encode(encoded).byteLength > maxActionBytes)
-      return portableError(413, 'action_too_large', false);
+    const encoded = await readBoundedActionText(ctx.request, maxActionBytes);
+    if (encoded === null) return portableError(413, 'action_too_large', false);
     type ActionBody = {
       version?: unknown;
       view?: unknown;

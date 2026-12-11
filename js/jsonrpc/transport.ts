@@ -63,7 +63,7 @@ import { Process } from 'fino:process';
 import { HttpClient } from 'fino:net/http/client';
 import { formatSseEvent, parseEventStream } from 'fino:net/http/eventstream';
 import { onAbort } from 'internal:abort';
-import { encodeUtf8 } from 'internal:encoding';
+import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 import { Channel, UnboundedChannel } from 'internal:stream';
 import type { Writer } from 'internal:stream';
 import { readLines } from 'internal:stream/text';
@@ -530,6 +530,14 @@ export interface SseTransportOptions {
   endpointEvent?: string;
   /** Event type whose data is an inbound message. Defaults to `'message'`. */
   messageEvent?: string;
+  /**
+   * Allow the server's `endpoint` event to target a different origin than `url`.
+   *
+   * Defaults to `false` (cross-origin endpoints are rejected to prevent SSRF
+   * and credential leakage). When opted in, `authorization` and `cookie`
+   * headers are still stripped from cross-origin POST requests.
+   */
+  allowCrossOriginEndpoint?: boolean;
   /** Injectable HTTP request effect for simulation and custom networking policy. */
   request?: SseHttpRequest;
   /** Cleanup paired with an injected `request` effect, run by `close()`. */
@@ -563,13 +571,21 @@ export function sseTransport(opts: SseTransportOptions): DisposableTransport {
   const headers = opts.headers ?? {};
   const endpointEvent = opts.endpointEvent ?? 'endpoint';
   const messageEvent = opts.messageEvent ?? 'message';
+  const allowCrossOriginEndpoint = opts.allowCrossOriginEndpoint ?? false;
+  const baseUrl = new URL(opts.url);
+  if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') {
+    throw new JsonRpcError(
+      `SSE transport URL must use http: or https: (got ${baseUrl.protocol})`,
+      INTERNAL_ERROR,
+    );
+  }
   const httpClient = opts.request ? null : new HttpClient();
   const request: SseHttpRequest = opts.request ?? ((url, init) => httpClient!.request(url, init));
   const {
     promise: endpoint,
     resolve: endpointResolve,
     reject: endpointReject,
-  } = Promise.withResolvers<string>();
+  } = Promise.withResolvers<{ url: string; crossOrigin: boolean }>();
   let endpointSettled = false;
   let closed = false;
   let body: (AsyncIterable<Uint8Array> & { close?(): Promise<void> | void }) | null = null;
@@ -588,8 +604,27 @@ export function sseTransport(opts: SseTransportOptions): DisposableTransport {
         if (closed) break;
         if (event.type === endpointEvent) {
           if (!endpointSettled) {
+            let resolved: URL;
+            try {
+              resolved = new URL(event.data, baseUrl);
+            } catch {
+              throw new JsonRpcError('SSE endpoint event is not a valid URL', INTERNAL_ERROR);
+            }
+            if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+              throw new JsonRpcError(
+                `SSE endpoint URL must use http: or https: (got ${resolved.protocol})`,
+                INTERNAL_ERROR,
+              );
+            }
+            const crossOrigin = resolved.origin !== baseUrl.origin;
+            if (crossOrigin && !allowCrossOriginEndpoint) {
+              throw new JsonRpcError(
+                `SSE endpoint origin ${resolved.origin} does not match ${baseUrl.origin}`,
+                INTERNAL_ERROR,
+              );
+            }
             endpointSettled = true;
-            endpointResolve(new URL(event.data, opts.url).toString());
+            endpointResolve({ url: resolved.toString(), crossOrigin });
           }
         } else if (event.type === messageEvent && event.data) {
           await ch.writer.write(event.data);
@@ -610,10 +645,16 @@ export function sseTransport(opts: SseTransportOptions): DisposableTransport {
   return disposable({
     async send(message: string): Promise<void> {
       if (closed) throw new JsonRpcError('SSE transport is closed', INTERNAL_ERROR);
-      const messageUrl = await endpoint;
-      const response = await request(messageUrl, {
+      const target = await endpoint;
+      const postHeaders: Record<string, string> = { 'content-type': 'application/json' };
+      for (const [key, value] of Object.entries(headers)) {
+        const lower = key.toLowerCase();
+        if (target.crossOrigin && (lower === 'authorization' || lower === 'cookie')) continue;
+        postHeaders[key] = value;
+      }
+      const response = await request(target.url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', ...headers },
+        headers: postHeaders,
         body: message,
       });
       if (response.status < 200 || response.status >= 300) {
@@ -954,6 +995,29 @@ export interface HttpSseServerTransportOptions {
    */
   allowedOrigins?: string[] | ((origin: string, request: Request) => boolean | Promise<boolean>);
   /**
+   * Host header allow-list or predicate to defend against DNS rebinding.
+   *
+   * Entries may be hostnames (`'127.0.0.1'`, `'localhost'`, `'[::1]'`) or
+   * explicit `host:port` pairs. Rejected requests receive HTTP `403`.
+   */
+  allowedHosts?: string[] | ((host: string, request: Request) => boolean | Promise<boolean>);
+  /**
+   * Maximum POST request body size in bytes. Defaults to `4 MiB` (`4_194_304`).
+   * Requests exceeding this limit receive HTTP `413`.
+   */
+  maxBodyBytes?: number;
+  /**
+   * Maximum number of concurrent active sessions. Defaults to `1024`.
+   * When full, the least-recently-active session is evicted before creating a new one.
+   */
+  maxSessions?: number;
+  /**
+   * Idle timeout in milliseconds before inactive sessions become eligible for
+   * eviction on new session creation. Defaults to `1_800_000` (30 minutes);
+   * pass `0` to disable time-based idle eviction.
+   */
+  sessionIdleTimeoutMs?: number;
+  /**
    * Maximum number of server-pushed SSE events retained per session for
    * `Last-Event-ID` replay on reconnect. Defaults to `32`; pass `0` to
    * disable replay buffering.
@@ -1043,11 +1107,15 @@ interface ServerHttpSession {
   replay: ServerSseEvent[];
   closed: boolean;
   eventSeq: number;
+  lastActiveAt: number;
 }
 
 const DEFAULT_SERVER_SESSION_HEADER = 'x-jsonrpc-session-id';
 const DEFAULT_INIT_METHOD = 'initialize';
 const DEFAULT_REPLAY_BUFFER_SIZE = 32;
+const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_SESSIONS = 1024;
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60_000;
 
 function isJsonRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -1090,6 +1158,55 @@ function sameOrigin(request: Request, origin: string): boolean {
   } catch {
     return false;
   }
+}
+
+function requestHost(request: Request): string | null {
+  const unsafe = request as Request & {
+    _getUnsafeHeader?: (name: string) => string | null;
+  };
+  const header = request.headers.get('host') ?? unsafe._getUnsafeHeader?.('host') ?? null;
+  if (header !== null) return header.trim().toLowerCase();
+  try {
+    return new URL(request.url).host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function stripPortFromHost(host: string): string {
+  if (host.startsWith('[')) {
+    const close = host.indexOf(']');
+    return close >= 0 ? host.slice(0, close + 1) : host;
+  }
+  const colon = host.indexOf(':');
+  return colon >= 0 ? host.slice(0, colon) : host;
+}
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const len = Number(declared);
+    if (Number.isFinite(len) && len > maxBytes) return null;
+  }
+  const body = request.body;
+  if (body === null) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const raw of body as AsyncIterable<Uint8Array | ArrayBuffer>) {
+    const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    total += u8.byteLength;
+    if (total > maxBytes) return null;
+    chunks.push(u8);
+  }
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return decodeUtf8(chunks[0]!);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return decodeUtf8(out);
 }
 
 /**
@@ -1143,6 +1260,21 @@ export function httpSseServerTransport(
   if (!Number.isSafeInteger(replayBufferSize) || replayBufferSize < 0) {
     throw new RangeError('replayBufferSize must be a non-negative safe integer');
   }
+  const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 0) {
+    throw new RangeError('maxBodyBytes must be a non-negative safe integer');
+  }
+  const maxSessions = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
+  if (!Number.isSafeInteger(maxSessions) || maxSessions < 1) {
+    throw new RangeError('maxSessions must be a positive safe integer');
+  }
+  const sessionIdleTimeoutMs = opts.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+  if (!Number.isSafeInteger(sessionIdleTimeoutMs) || sessionIdleTimeoutMs < 0) {
+    throw new RangeError('sessionIdleTimeoutMs must be a non-negative safe integer');
+  }
+  const allowedHostsLower = Array.isArray(opts.allowedHosts)
+    ? opts.allowedHosts.map((h) => h.trim().toLowerCase())
+    : null;
   const sessionHeaderDisplay = opts.sessionHeader ?? DEFAULT_SERVER_SESSION_HEADER;
   const sessionHeader = sessionHeaderDisplay.toLowerCase();
   const initMethod = opts.initMethod ?? DEFAULT_INIT_METHOD;
@@ -1153,7 +1285,19 @@ export function httpSseServerTransport(
   const isInitRequest = (value: unknown): boolean =>
     isJsonRecord(value) && value.method === initMethod && 'id' in value;
 
+  const hostAllowed = async (request: Request): Promise<boolean> => {
+    const host = requestHost(request);
+    if (host === null || host === '') return false;
+    if (allowedHostsLower !== null) {
+      const hostname = stripPortFromHost(host);
+      return allowedHostsLower.some((allowed) => allowed === host || allowed === hostname);
+    }
+    if (typeof opts.allowedHosts === 'function') return opts.allowedHosts(host, request);
+    return true;
+  };
+
   const originAllowed = async (request: Request): Promise<boolean> => {
+    if (!(await hostAllowed(request))) return false;
     const origin = requestOrigin(request);
     if (!origin) return true;
     if (Array.isArray(opts.allowedOrigins)) return opts.allowedOrigins.includes(origin);
@@ -1188,7 +1332,39 @@ export function httpSseServerTransport(
   const formatSsePayload = (event: ServerSseEvent): Uint8Array =>
     encodeUtf8(formatSseEvent({ id: event.id, event: eventName, data: event.data }));
 
+  const evictIdleSessions = (now: number): void => {
+    if (sessionIdleTimeoutMs <= 0) return;
+    for (const session of [...sessions.values()]) {
+      if (session.outboxes.size === 0 && now - session.lastActiveAt >= sessionIdleTimeoutMs) {
+        void closeSessionRecord(session);
+      }
+    }
+  };
+
   const createSession = (): ServerHttpSession => {
+    const now = Date.now();
+    evictIdleSessions(now);
+    while (sessions.size >= maxSessions) {
+      let victim: ServerHttpSession | undefined;
+      for (const candidate of sessions.values()) {
+        if (victim === undefined) {
+          victim = candidate;
+          continue;
+        }
+        const victimHasStreams = victim.outboxes.size > 0;
+        const candidateHasStreams = candidate.outboxes.size > 0;
+        if (victimHasStreams && !candidateHasStreams) {
+          victim = candidate;
+        } else if (
+          victimHasStreams === candidateHasStreams &&
+          candidate.lastActiveAt < victim.lastActiveAt
+        ) {
+          victim = candidate;
+        }
+      }
+      if (victim === undefined) break;
+      void closeSessionRecord(victim);
+    }
     const id = generateId();
     const record: ServerHttpSession = {
       id,
@@ -1197,6 +1373,7 @@ export function httpSseServerTransport(
       replay: [],
       closed: false,
       eventSeq: 0,
+      lastActiveAt: now,
     };
     sessions.set(id, record);
     opts.onSessionOpen?.(id);
@@ -1219,6 +1396,7 @@ export function httpSseServerTransport(
     if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
     const session = sessions.get(id);
     if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+    session.lastActiveAt = Date.now();
     const accept = request.headers.get('accept') ?? '';
     if (!accept.includes('text/event-stream')) {
       return new Response('Not acceptable', { status: 406 });
@@ -1273,9 +1451,13 @@ export function httpSseServerTransport(
   };
 
   const handlePost = async (request: Request): Promise<Response> => {
+    const rawBody = await readBoundedText(request, maxBodyBytes);
+    if (rawBody === null) {
+      return new Response('Payload Too Large', { status: 413 });
+    }
     let message: unknown;
     try {
-      message = JSON.parse(await request.text());
+      message = JSON.parse(rawBody);
     } catch {
       return new Response(formatJsonRpcError(PARSE_ERROR, 'Parse error'), {
         headers: { 'content-type': 'application/json' },
@@ -1294,6 +1476,7 @@ export function httpSseServerTransport(
       if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
       session = sessions.get(id);
       if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+      session.lastActiveAt = Date.now();
     }
     if (Array.isArray(message)) {
       if (!message.some(isJsonRpcRequest)) {
@@ -1332,6 +1515,7 @@ export function httpSseServerTransport(
     if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
     const session = sessions.get(id);
     if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+    session.lastActiveAt = Date.now();
     await closeSessionRecord(session);
     return new Response(null, { status: 202 });
   };

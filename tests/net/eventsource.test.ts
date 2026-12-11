@@ -246,6 +246,28 @@ describe('EventSourceReader', () => {
     const events = await collect(new EventSourceReader(source('data: a\ndata:\ndata: b\n\n')));
     t.equal(events[0]!.data, 'a\n\nb');
   });
+  it('close() terminates the underlying source stream and read() returns done afterward', async (t) => {
+    let cleaned = 0;
+    async function* infiniteSource(): AsyncGenerator<Uint8Array> {
+      try {
+        yield new TextEncoder().encode('data: first\n\n');
+        yield new TextEncoder().encode('data: second\n\n');
+        yield new TextEncoder().encode('data: third\n\n');
+      } finally {
+        cleaned++;
+      }
+    }
+    const reader = new EventSourceReader(infiniteSource());
+    const first = await reader.read();
+    t.equal(first.done, false);
+    t.equal(first.value?.data, 'first');
+    await reader.close();
+    t.equal(reader.closed, true, 'reader marked closed');
+    t.equal(cleaned, 1, 'underlying async generator finalized on close()');
+    const afterClose = await reader.read();
+    t.equal(afterClose.done, true, 'read() after close() returns done');
+    t.equal(afterClose.value, undefined);
+  });
 });
 describe('formatSseEvent', () => {
   it('formats single-line and multi-line data with optional fields', async (t) => {

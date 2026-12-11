@@ -9,6 +9,7 @@ import {
   serializeRequest,
   serializeResponse,
 } from 'fino:net/http';
+import { _buildResponseHead } from 'internal:net/http/wire';
 const encodeUtf8 = (s: string) => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView) => new TextDecoder().decode(b);
 describe('body byte ownership', () => {
@@ -401,18 +402,42 @@ describe('HTTP/1 release hardening corpus', () => {
     t.equal(req.headers.get('content-length'), '5, 5');
     t.equal(await req.text(), 'hello');
   });
-  it('uses chunked Transfer-Encoding precedence over Content-Length', async (t) => {
-    const req = await parseRequest(
+  it('rejects requests carrying both Transfer-Encoding and Content-Length (RFC 9112 §6.3)', async (t) => {
+    await t.rejects(
+      () =>
+        parseRequest(
+          source(
+            'POST /te-cl HTTP/1.1\r\n' +
+              'Content-Length: 999\r\n' +
+              'Transfer-Encoding: gzip, chunked\r\n' +
+              '\r\n' +
+              '5\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n',
+          ),
+        ),
+      /both Transfer-Encoding and Content-Length/i,
+    );
+    await t.rejects(
+      () =>
+        parseRequest(
+          source('POST /dup-te HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n'),
+        ),
+      /Invalid Transfer-Encoding/i,
+    );
+    await t.rejects(
+      () =>
+        parseRequest(
+          source('POST /unknown-te HTTP/1.1\r\nTransfer-Encoding: foo, chunked\r\n\r\n0\r\n\r\n'),
+        ),
+      /Invalid Transfer-Encoding/i,
+    );
+    // Responses with Transfer-Encoding: chunked still strip Content-Length.
+    const res = await parseResponse(
       source(
-        'POST /te-cl HTTP/1.1\r\n' +
-          'Content-Length: 999\r\n' +
-          'Transfer-Encoding: gzip, chunked\r\n' +
-          '\r\n' +
-          '5\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n',
+        'HTTP/1.1 200 OK\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
       ),
     );
-    t.equal(req.headers.get('content-length'), null, 'Content-Length removed after TE precedence');
-    t.equal(await req.text(), 'hello');
+    t.equal(res.headers.get('content-length'), null, 'response Content-Length removed under TE');
+    t.equal(await res.text(), 'hello');
   });
   it('treats HEAD, 204, and 304 responses as bodyless despite framing', async (t) => {
     const head = await parseResponse(
@@ -859,5 +884,93 @@ describe('Serialization', () => {
     t.equal(parsed.headers.get('content-type'), 'application/json');
     const obj = await parsed.json();
     t.equal(obj.status, 'ok');
+  });
+  it('skips zero-byte chunks from async iterable bodies without truncating', async (t) => {
+    const res = new Response(
+      (async function* () {
+        yield new Uint8Array(0);
+        yield encodeUtf8('ok');
+        yield new Uint8Array(0);
+        yield encodeUtf8('!');
+      })() as any,
+    );
+    t.equal(await res.text(), 'ok!', 'empty chunks do not prematurely close ReadableStream');
+  });
+  it('serializeRequest preserves query on bare-host URLs and strips fragments', async (t) => {
+    const req = new Request('http://example.com?a=1#frag');
+    const text = decodeUtf8(await collectBody(serializeRequest(req as never)));
+    t.ok(text.startsWith('GET /?a=1 HTTP/1.1\r\n'), `request line preserves query: ${text}`);
+    t.ok(text.includes('host: example.com\r\n'), 'host omits query and fragment');
+    t.ok(!text.includes('#frag'), 'fragment is never transmitted on the wire');
+  });
+  it('rejects CR/LF in Response statusText and _buildResponseHead', (t) => {
+    t.throws(
+      () => new Response('', { statusText: 'OK\r\nX-Injected: 1' }),
+      TypeError,
+      'Response constructor rejects CRLF statusText',
+    );
+    t.throws(
+      () =>
+        _buildResponseHead({
+          version: 'HTTP/1.1',
+          status: 200,
+          statusText: 'OK\r\nX-Injected: 1',
+          headers: new Headers(),
+        } as never),
+      TypeError,
+      '_buildResponseHead rejects CRLF statusText',
+    );
+  });
+  it('bounds chunk-size lines, trailers, and streams large chunks in slices', async (t) => {
+    // Oversized chunk-size extension line (> 8 KiB) without CRLF is rejected immediately.
+    const longExt = await parseRequest(
+      source(
+        'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n' + '5;' + 'a'.repeat(16 * 1024),
+      ),
+    );
+    await t.rejects(() => longExt.text(), /exceeds 8192 bytes/i);
+
+    // Excessive trailer count (> 100) is rejected.
+    let manyTrailers = 'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n';
+    for (let i = 0; i < 105; i++) manyTrailers += `X-T-${i}: v\r\n`;
+    manyTrailers += '\r\n';
+    const trailerReq = await parseRequest(source(manyTrailers));
+    await t.rejects(() => trailerReq.text(), /trailer header count exceeds/i);
+
+    // A large single chunk (> 64 KiB) streams in bounded <= 64 KiB slices without waiting for full chunk.
+    const size = 150 * 1024;
+    const payload = 'z'.repeat(size);
+    const bigReq = await parseRequest(
+      source(
+        `POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n${size.toString(16)}\r\n${payload}\r\n0\r\n\r\n`,
+      ),
+    );
+    const sliceSizes: number[] = [];
+    let total = 0;
+    for await (const chunk of bigReq.body!) {
+      sliceSizes.push(chunk.byteLength);
+      total += chunk.byteLength;
+    }
+    t.equal(total, size, 'full chunk payload received');
+    t.ok(sliceSizes.length >= 3, 'large chunk yielded across multiple bounded slices');
+    t.ok(
+      sliceSizes.every((len) => len <= 64 * 1024),
+      'every yielded slice is at most 64 KiB',
+    );
+  });
+  it('does not emit unhandled rejections for unused chunked trailers on body failure', async (t) => {
+    const res1 = await parseResponse(
+      source('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel'),
+    );
+    await t.rejects(() => res1.text(), /Unexpected end of chunked stream/);
+    // Allow microtasks to flush; an unguarded trailers deferred would trigger unhandledrejection.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Callers that DO await res.trailers still receive the rejection.
+    const res2 = await parseResponse(
+      source('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel'),
+    );
+    await t.rejects(() => res2.text(), /Unexpected end of chunked stream/);
+    await t.rejects(() => res2.trailers, /Unexpected end of chunked stream/);
   });
 });

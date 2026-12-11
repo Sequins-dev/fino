@@ -383,7 +383,7 @@ export class ZlibRawMessageInflater {
    * const second = inflater.inflateMessage(frame2Payload);
    * ```
    */
-  inflateMessage(data: ByteInput): Uint8Array {
+  inflateMessage(data: ByteInput, maxOutputBytes: number = Number.MAX_SAFE_INTEGER): Uint8Array {
     this.#assertOpen();
     const u8 = toU8(data);
     const input = new Uint8Array(u8.byteLength + 4);
@@ -391,13 +391,20 @@ export class ZlibRawMessageInflater {
     input.set([0, 0, 255, 255], u8.byteLength);
     this.#zs.setInput(input);
     const parts: Uint8Array[] = [];
+    let total = 0;
     try {
       let r;
       do {
         this.#zs.setOutput(this.#outBuf);
         r = this.#zlib.symbols.inflate(this.#zs.buffer, Z_SYNC_FLUSH);
         const produced = CHUNK - this.#zs.availOut;
-        if (produced > 0) parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
+        if (produced > 0) {
+          if (produced > maxOutputBytes - total) {
+            throw new RangeError(`Inflated message exceeds maxOutputBytes (${maxOutputBytes})`);
+          }
+          total += produced;
+          parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
+        }
         if (r !== Z_OK && r !== Z_BUF_ERROR && r !== Z_STREAM_END)
           throw new Error(`zlib inflate error (${r})`);
         if (r === Z_STREAM_END) break;
@@ -446,9 +453,20 @@ class ZlibCodec extends AbstractCompressionTransform {
   #isDeflate: boolean;
   #finished = false;
   #pendingError: Error | null = null;
-  constructor(windowBits: number, level: number, isDeflate: boolean) {
+  #maxOutputBytes: number;
+  #limitName: 'maxOutputBytes' | 'expectedOutputBytes';
+  #outputBytes = 0;
+  constructor(
+    windowBits: number,
+    level: number,
+    isDeflate: boolean,
+    maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+    limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+  ) {
     super();
     this.#isDeflate = isDeflate;
+    this.#maxOutputBytes = maxOutputBytes;
+    this.#limitName = limitName;
     const r0 = isDeflate
       ? this.#zlib.symbols.deflateInit2_(
           this.#zs.buffer,
@@ -480,7 +498,15 @@ class ZlibCodec extends AbstractCompressionTransform {
         ? this.#zlib.symbols.deflate(this.#zs.buffer, Z_NO_FLUSH)
         : this.#zlib.symbols.inflate(this.#zs.buffer, Z_NO_FLUSH);
       const produced = CHUNK - this.#zs.availOut;
-      if (produced > 0) parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
+      if (produced > 0) {
+        if (!this.#isDeflate && produced > this.#maxOutputBytes - this.#outputBytes) {
+          throw new RangeError(
+            `Decompressed output exceeds ${this.#limitName} (${this.#maxOutputBytes})`,
+          );
+        }
+        this.#outputBytes += produced;
+        parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
+      }
       if (r === Z_STREAM_END) {
         if (!this.#isDeflate && this.#zs.availIn > 0) {
           this.#pendingError = new TypeError('zlib inflate: trailing data after compressed stream');
@@ -597,7 +623,11 @@ export class ZlibDecompressor extends ZlibCodec {
    * const inflate = new ZlibDecompressor('gzip');
    * ```
    */
-  constructor(format: ZlibCompressionFormat) {
-    super(windowBitsForDecompress(format), Z_DEFAULT_COMPRESSION, false);
+  constructor(
+    format: ZlibCompressionFormat,
+    maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+    limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+  ) {
+    super(windowBitsForDecompress(format), Z_DEFAULT_COMPRESSION, false, maxOutputBytes, limitName);
   }
 }

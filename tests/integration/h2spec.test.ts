@@ -424,6 +424,7 @@ async function _runSection(
     const junitPath = `/tmp/fino-h2spec-${section.replace(/\//g, '-')}-${Date.now()}.xml`;
     const proc = new Process(h2specPath, [
       section,
+      '-S',
       '-h',
       '127.0.0.1',
       '-p',
@@ -478,7 +479,7 @@ async function _runSection(
   };
 }
 async function _runDryrun(h2specPath: string): Promise<string> {
-  const proc = new Process(h2specPath, ['--dryrun']);
+  const proc = new Process(h2specPath, ['--dryrun', '-S']);
   try {
     proc.stdin.close();
   } catch {}
@@ -531,7 +532,10 @@ async function _assertH2specUnitPasses(
       t.ok(true, `${parsed.passing.length} h2spec case(s) passed`);
       return;
     }
+    // Retries exist strictly to recover from missing/empty JUnit caused by
+    // probe-connection teardown races; never retry actual protocol failures.
     lastFailing = parsed.failing;
+    break;
   }
   const lines = lastFailing.map((id) => `  ${id}`).join('\n');
   t.fail(

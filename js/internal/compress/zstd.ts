@@ -424,17 +424,25 @@ export class ZstdCompressor extends ZstdCodec {
 export class ZstdDecompressor extends ZstdCodec {
   #lib = requireZstd();
   #dctx: Pointer;
+  #maxOutputBytes: number;
+  #limitName: 'maxOutputBytes' | 'expectedOutputBytes';
+  #outputBytes = 0;
   /**
    * Create a decompression context.
    *
    * Throws if `libzstd` is unavailable or `ZSTD_createDCtx` fails.
    */
-  constructor() {
+  constructor(
+    maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+    limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+  ) {
     const lib = requireZstd();
     super(Number(lib.symbols.ZSTD_DStreamOutSize()));
     const dctx = lib.symbols.ZSTD_createDCtx();
     if (!dctx) throw new Error('ZSTD_createDCtx failed');
     this.#dctx = dctx;
+    this.#maxOutputBytes = maxOutputBytes;
+    this.#limitName = limitName;
   }
   /**
    * Decompress one chunk, returning zero or more plaintext chunks.
@@ -453,7 +461,16 @@ export class ZstdDecompressor extends ZstdCodec {
         BigInt(this.#lib.symbols.ZSTD_decompressStream(this.#dctx, this.outStruct, this.inStruct)),
         'ZSTD_decompressStream',
       );
-      this.takeOut(parts);
+      const produced = Number(this.outDv.getBigUint64(16, true));
+      if (produced > 0) {
+        if (produced > this.#maxOutputBytes - this.#outputBytes) {
+          throw new RangeError(
+            `Decompressed output exceeds ${this.#limitName} (${this.#maxOutputBytes})`,
+          );
+        }
+        this.#outputBytes += produced;
+        parts.push(new Uint8Array(this.outBuf, 0, produced).slice());
+      }
     }
     return parts;
   }

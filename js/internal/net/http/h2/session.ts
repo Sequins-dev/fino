@@ -310,55 +310,56 @@ export class Nghttp2Session {
     const cbsHandle = new ArrayBuffer(8);
     const cbsRc = sym!.nghttp2_session_callbacks_new(Pointer.of(cbsHandle)) as number;
     if (cbsRc !== 0) throw new Error(`nghttp2_session_callbacks_new failed: ${cbsRc}`);
-    // 2. Allocate the session handle buffer.
-    const sessionHandle = new ArrayBuffer(8);
-    // 3. Create the Nghttp2Session JS wrapper (to set up callbacks on it).
-    const session = new Nghttp2Session(sessionHandle, cb);
-    // 4. Register FfiCallbacks (GC-pinned).
-    session.#installCallbacks(cbsHandle);
-    // 5. Create the nghttp2 session.
-    //    nghttp2_session_server_new2(session**, callbacks*, user_data*, option*)
-    //    We pass Pointer.of(sessionHandle) for the out-pointer.
+    // 2. Allocate nghttp2_option before creating any FfiCallbacks.
     const optionHandle = new ArrayBuffer(8);
     const optionRc = sym!.nghttp2_option_new(Pointer.of(optionHandle)) as number;
     if (optionRc !== 0) {
-      session.#closed = true;
       sym!.nghttp2_session_callbacks_del(cbsHandle);
       throw new Error(`nghttp2_option_new failed: ${optionRc}`);
     }
-    sym!.nghttp2_option_set_no_auto_window_update(optionHandle, 1);
-    // The server driver performs RFC 9113 message validation itself. Disable
-    // nghttp2's overlapping validator so malformed fields reach our callbacks
-    // consistently across nghttp2 versions and receive the required RST_STREAM.
-    if (isServer) sym!.nghttp2_option_set_no_http_messaging(optionHandle, 1);
-    let rc: number;
+    // 3. Create the Nghttp2Session JS wrapper and install callbacks + session.
+    const sessionHandle = new ArrayBuffer(8);
+    const session = new Nghttp2Session(sessionHandle, cb);
+    let sessionCreated = false;
     try {
-      if (isServer) {
-        rc = sym!.nghttp2_session_server_new2(
-          Pointer.of(sessionHandle),
-          cbsHandle,
-          null,
-          optionHandle,
-        ) as number;
-      } else {
-        rc = sym!.nghttp2_session_client_new2(
-          Pointer.of(sessionHandle),
-          cbsHandle,
-          null,
-          optionHandle,
-        ) as number;
+      session.#installCallbacks(cbsHandle);
+      sym!.nghttp2_option_set_no_auto_window_update(optionHandle, 1);
+      // The server driver performs RFC 9113 message validation itself. Disable
+      // nghttp2's overlapping validator so malformed fields reach our callbacks
+      // consistently across nghttp2 versions and receive the required RST_STREAM.
+      if (isServer) sym!.nghttp2_option_set_no_http_messaging(optionHandle, 1);
+      const rc = isServer
+        ? (sym!.nghttp2_session_server_new2(
+            Pointer.of(sessionHandle),
+            cbsHandle,
+            null,
+            optionHandle,
+          ) as number)
+        : (sym!.nghttp2_session_client_new2(
+            Pointer.of(sessionHandle),
+            cbsHandle,
+            null,
+            optionHandle,
+          ) as number);
+      if (rc !== 0) {
+        throw new Error(`nghttp2_session_${isServer ? 'server' : 'client'}_new2 failed: ${rc}`);
       }
+      sessionCreated = true;
+      session.#installDataProvider();
+      return session;
+    } catch (err) {
+      session.#closed = true;
+      if (sessionCreated) {
+        try {
+          sym!.nghttp2_session_del?.(sessionHandle);
+        } catch {}
+      }
+      session.#closeCallbacks();
+      throw err;
     } finally {
       sym!.nghttp2_option_del(optionHandle);
       sym!.nghttp2_session_callbacks_del(cbsHandle);
     }
-    if (rc !== 0) {
-      session.#closed = true;
-      throw new Error(`nghttp2_session_${isServer ? 'server' : 'client'}_new2 failed: ${rc}`);
-    }
-    // 6. Register the shared data provider.
-    session.#installDataProvider();
-    return session;
   }
   #installCallbacks(cbsHandle: ArrayBuffer): void {
     const cb = this.#cb;
@@ -952,11 +953,19 @@ export class Nghttp2Session {
       this.#free();
     }
   }
+  /** Close all installed FFI callbacks idempotently. */
+  #closeCallbacks(): void {
+    for (const cb of this.#callbacks) {
+      try {
+        cb.close();
+      } catch {}
+    }
+    this.#callbacks.length = 0;
+  }
   /** Release the native session and its callbacks; runs exactly once. */
   #free(): void {
     sym!.nghttp2_session_del(this.#sessionHandle);
-    for (const cb of this.#callbacks) cb.close();
-    this.#callbacks.length = 0;
+    this.#closeCallbacks();
   }
   #assertOpen(op: string): void {
     if (this.#closed) throw new Error(`nghttp2 session closed: ${op}`);

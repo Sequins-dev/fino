@@ -56,6 +56,7 @@ import { Code } from 'fino:ui/components';
 import { componentCss } from 'fino:ui/components/html';
 import { renderToHtml } from 'fino:ui/html';
 import { rejectCrossOrigin } from 'internal:ui/web/security';
+import { timingSafeEqualString } from '../internal/security/encoding.ts';
 import { writeTopicSseStream, type SseEventWriter } from 'internal:ui/web/sse';
 /** Metadata optionally exported by a slide module. */
 export interface PresentationMeta {
@@ -699,7 +700,7 @@ setInterval(()=>{const shell=root.querySelector('[data-started-at]');const clock
       const form = await ctx.request.formData();
       const session = this.#viewerSessions.get(String(form.get('session') ?? ''));
       if (!session) return new Response('Viewer session not found', { status: 404 });
-      if (String(form.get('nonce') ?? '') !== session.nonce)
+      if (!timingSafeEqualString(String(form.get('nonce') ?? ''), session.nonce))
         return new Response('Forbidden: nonce', { status: 403 });
       const command = String(form.get('command') ?? '');
       if (command === 'next')
@@ -731,7 +732,7 @@ setInterval(()=>{const shell=root.querySelector('[data-started-at]');const clock
       const rejected = rejectCrossOrigin(ctx.request);
       if (rejected) return rejected;
       const form = await ctx.request.formData();
-      if (String(form.get('nonce') ?? '') !== this.#nonce)
+      if (!timingSafeEqualString(String(form.get('nonce') ?? ''), this.#nonce))
         return new Response('Forbidden: nonce', { status: 403 });
       const command = String(form.get('command') ?? '');
       if (command === 'next') await this.next();

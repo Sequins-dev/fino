@@ -325,4 +325,78 @@ describe('fino:ui/web', () => {
     t.equal(replay.status, 200, 'replay short-circuits as a no-op stream');
     t.equal(runs(), 1, 'handler did not run twice');
   });
+
+  it('sets Secure on CSRF cookies for HTTPS renders and stream-caps chunked JSON action bodies', async (t) => {
+    const app = new App();
+    const ui = app
+      .value('cookies', cookies())
+      .value(
+        'session',
+        sessions({
+          store: memoryStore({ namespace: 'cap-sessions' }),
+          keys: [{ id: 'test', secret: 'cap-session-secret' }],
+          ttlMs: 6e4,
+        }),
+      )
+      .layer(
+        webUI({
+          store: memoryStore(),
+          secret: 'https-cap-secret',
+          maxActionBytes: 128,
+        }),
+      );
+    const v = view({
+      id: 'cap-view',
+      state: () => ({ n: new Signal<unknown>(0) }),
+      actions: {
+        bump: {
+          handler({ state }) {
+            state.n!.set((n: unknown) => Number(n) + 1);
+          },
+        },
+      },
+      render({ state, actions }) {
+        return h('form', { action: actions.bump }, h('button', null, String(state.n!.get())));
+      },
+    });
+    ui.get('/cap').handle(page((ctx) => h('main', null, v.mount(ctx))));
+    ui.post('/cap').handle(page((ctx) => h('main', null, v.mount(ctx))));
+
+    const httpsPage = (await app.handle(
+      new Request('https://secure.local/cap') as never,
+    )) as unknown as Response;
+    const setCookies = httpsPage.headers.getSetCookie();
+    t.ok(
+      setCookies.some((c) => c.startsWith('fi_csrf=') && c.includes('Secure')),
+      'HTTPS render sets Secure on fi_csrf cookie',
+    );
+
+    const cookie = cookieHeader(httpsPage);
+    let pulls = 0;
+    const hugeChunkedBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        if (pulls > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(64).fill(97));
+      },
+    });
+    const oversized = (await app.handle(
+      new Request('https://secure.local/cap?_action=cap-view.bump', {
+        method: 'POST',
+        headers: {
+          cookie,
+          'content-type': 'application/json',
+          origin: 'https://secure.local',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: hugeChunkedBody,
+        duplex: 'half',
+      } as RequestInit) as never,
+    )) as unknown as Response;
+    t.equal(oversized.status, 413, 'oversized chunked JSON action returns 413');
+    t.ok(pulls <= 4, `action stream aborted early after exceeding maxActionBytes (pulls=${pulls})`);
+  });
 });

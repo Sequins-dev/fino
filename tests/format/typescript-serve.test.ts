@@ -56,4 +56,43 @@ describe('fino:format/typescript transpileFiles', () => {
     )) as Response;
     t.equal(traversal.status, 403, 'path traversal is rejected');
   });
+
+  it('confines symlinks inside root, hides dotfiles by default, and returns 400 on bad URI/NUL', async (t) => {
+    const root = await tempDir();
+    const outside = await tempDir();
+    await writeText(`${outside}/secret.ts`, 'export const secret = 42;');
+    await writeText(`${root}/.hidden.ts`, 'export const hidden = 1;');
+    await fs.symlink(`${outside}/secret.ts`, `${root}/escape.ts`);
+
+    const app = new App();
+    const source = app.layer(transpileFiles(root, { prefix: '/src/' }));
+    source.get('/src/:file').handle(() => new Response('fallback', { status: 404 }) as never);
+
+    const escapeRes = (await app.handle(
+      new Request('http://local/src/escape.ts') as never,
+    )) as unknown as Response;
+    t.equal(escapeRes.status, 403, 'symlink pointing outside root is rejected with 403');
+
+    const dotRes = (await app.handle(
+      new Request('http://local/src/.hidden.ts') as never,
+    )) as unknown as Response;
+    t.equal(dotRes.status, 404, 'dotfile falls through by default');
+
+    const denyApp = new App();
+    denyApp.layer(transpileFiles(root, { prefix: '/src/', dotfiles: 'deny' }));
+    const dotDenyRes = (await denyApp.handle(
+      new Request('http://local/src/.hidden.ts') as never,
+    )) as unknown as Response;
+    t.equal(dotDenyRes.status, 403, 'dotfiles: deny returns 403');
+
+    const badPct = (await app.handle(
+      new Request('http://local/src/%ZZ.ts') as never,
+    )) as unknown as Response;
+    t.equal(badPct.status, 400, 'malformed percent encoding returns 400 instead of 500');
+
+    const nulByte = (await app.handle(
+      new Request('http://local/src/a%00.ts') as never,
+    )) as unknown as Response;
+    t.equal(nulByte.status, 400, 'NUL byte returns 400');
+  });
 });

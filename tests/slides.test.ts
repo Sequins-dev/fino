@@ -265,6 +265,22 @@ describe('fino:ui/slides', () => {
       }),
     )) as Response;
     t.equal(rejected.status, 403, 'independent commands require the session nonce');
+    const sameSiteRejected = (await app.handle(
+      new Request('http://local/talk/_command', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: 'http://local',
+          'sec-fetch-site': 'same-site',
+        },
+        body: new URLSearchParams({
+          session: session.id,
+          nonce: session.nonce,
+          command: 'next',
+        }).toString(),
+      }) as never,
+    )) as unknown as Response;
+    t.equal(sameSiteRejected.status, 403, 'same-site Fetch Metadata rejected on slide commands');
     await events.return?.();
     await presentation.close();
   });

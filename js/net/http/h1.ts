@@ -55,6 +55,7 @@ import {
   Headers,
   Response,
 } from './index.ts';
+import { HttpParseError } from '../../internal/net/http/h1-wire.ts';
 import type { Request } from './index.ts';
 import { TextEncoder as _TextEncoder } from '../../globals/encoding.ts';
 import { decodeBase64Url } from 'fino:bytes';
@@ -485,6 +486,10 @@ export class H1ServerDriver implements ServerDriver {
     const arena = new Arena(65536);
     const vecs: Uint8Array[] = new Array(MAX_BATCH_IOV);
     const pending = new Map<number, PendingEntry>();
+    const pendingContinues = new Map<
+      number,
+      { resolve: () => void; reject: (e: unknown) => void }
+    >();
     let nextSeq = 0;
     let nextWriteSeq = 0;
     let inFlight = 0;
@@ -516,8 +521,19 @@ export class H1ServerDriver implements ServerDriver {
       }
       scopes.clear();
     }
+    function abortContinues(reason: unknown): void {
+      for (const entry of pendingContinues.values()) entry.reject(reason);
+      pendingContinues.clear();
+    }
+    function sendContinue(seq: number): Promise<void> {
+      return new Promise<void>((resolve, reject) => {
+        pendingContinues.set(seq, { resolve, reject });
+        notify();
+      });
+    }
     const onForceClose = () => {
       connectionFailed = true;
+      abortContinues(opts.signal!.reason);
       abortScopes(opts.signal!.reason);
       notify();
     };
@@ -544,7 +560,7 @@ export class H1ServerDriver implements ServerDriver {
       return nextSeq - nextWriteSeq;
     }
     function hasReadyResponses() {
-      return pending.has(nextWriteSeq);
+      return pendingContinues.has(nextWriteSeq) || pending.has(nextWriteSeq);
     }
     function shouldReadMore() {
       return (
@@ -612,7 +628,20 @@ export class H1ServerDriver implements ServerDriver {
             parsed = await parseNextWithTimeout(bufferedOnly);
           } catch (e) {
             parserDone = true;
-            notifyScopes(clientGone('http/1.1', 'connection closed'));
+            if (e instanceof HttpParseError) {
+              const seq = nextSeq++;
+              stopAfterSeq = seq;
+              const statusText =
+                e.status === 431 ? 'Request Header Fields Too Large' : 'Bad Request';
+              pending.set(seq, {
+                kind: 'response',
+                prepared: await makeCloseResponse(e.status, statusText),
+                closeAfter: true,
+              });
+              notify();
+            } else {
+              notifyScopes(clientGone('http/1.1', 'connection closed'));
+            }
             break;
           }
           if (parsed.kind === 'idle-timeout') {
@@ -672,8 +701,15 @@ export class H1ServerDriver implements ServerDriver {
           const expect = req.headers.get('expect');
           if (expect !== null) {
             if (expect.toLowerCase().trim() === '100-continue') {
-              await writer.write(_100);
-              await writer.flush();
+              try {
+                // Serialize 100 Continue through flushResponses() so it never
+                // interleaves into an earlier pipelined response.
+                await sendContinue(seq);
+              } catch {
+                parserDone = true;
+                endScope(seq);
+                break;
+              }
             } else {
               stopAfterSeq = seq;
               parserDone = true;
@@ -898,12 +934,33 @@ export class H1ServerDriver implements ServerDriver {
       flushActive = true;
       try {
         while (hasReadyResponses()) {
+          const cont = pendingContinues.get(nextWriteSeq);
+          if (cont !== undefined) {
+            pendingContinues.delete(nextWriteSeq);
+            try {
+              await writer.write(_100);
+              await writer.flush();
+              cont.resolve();
+            } catch (e) {
+              connectionFailed = true;
+              const reason =
+                opts.signal?.aborted === true
+                  ? opts.signal.reason
+                  : clientGone('http/1.1', 'connection reset');
+              abortContinues(reason);
+              abortScopes(reason);
+              cont.reject(e);
+              break;
+            }
+            continue;
+          }
           const entrySeq = nextWriteSeq;
           const entry = pending.get(nextWriteSeq);
           if (entry === undefined) break;
           pending.delete(nextWriteSeq);
           nextWriteSeq++;
           if (entry.kind === 'upgrade') {
+            abortContinues(clientGone('http/1.1', 'connection upgraded'));
             try {
               await entry.conn._takeOver(reader, writer);
             } catch (err) {
@@ -918,7 +975,12 @@ export class H1ServerDriver implements ServerDriver {
           let closeAfter = false;
           batch.push(entry.prepared);
           closeAfter = entry.closeAfter;
-          while (!closeAfter && pending.has(nextWriteSeq) && batch.length < maxConcurrent) {
+          while (
+            !closeAfter &&
+            !pendingContinues.has(nextWriteSeq) &&
+            pending.has(nextWriteSeq) &&
+            batch.length < maxConcurrent
+          ) {
             const current = pending.get(nextWriteSeq);
             if (current === undefined || current.kind === 'upgrade') break;
             pending.delete(nextWriteSeq);
@@ -935,11 +997,12 @@ export class H1ServerDriver implements ServerDriver {
             connectionFailed = true;
             // A failed write means the client is gone (or the request was
             // abandoned mid-body): stop every handler still producing for it.
-            abortScopes(
+            const reason =
               opts.signal?.aborted === true
                 ? opts.signal.reason
-                : clientGone('http/1.1', 'connection reset'),
-            );
+                : clientGone('http/1.1', 'connection reset');
+            abortContinues(reason);
+            abortScopes(reason);
             break;
           } finally {
             arena.reset();
@@ -947,6 +1010,7 @@ export class H1ServerDriver implements ServerDriver {
           for (const seq of batchSeqs) endScope(seq);
           if (closeAfter) {
             parserDone = true;
+            abortContinues(clientGone('http/1.1', 'connection closed'));
             break;
           }
         }
@@ -975,6 +1039,7 @@ export class H1ServerDriver implements ServerDriver {
     } finally {
       opts.signal?.removeEventListener('abort', onForceClose);
       stopOnClosing();
+      abortContinues(clientGone('http/1.1', 'connection closed'));
       abortScopes(clientGone('http/1.1', 'connection closed'));
       if (opts.signal?.aborted === true) {
         // The socket was force-closed: its pending I/O is stranded, so do not

@@ -207,6 +207,7 @@ export function brotliCompress(data: ByteInput, opts?: BrotliCompressionOptions)
   const actual = Number(new DataView(sizeBuf).getBigUint64(0, true));
   return new Uint8Array(outBuf, 0, actual).slice();
 }
+const DEFAULT_MAX_DECOMPRESS_BYTES = 256 * 1024 * 1024;
 /**
  * Decompress a complete Brotli buffer.
  *
@@ -222,7 +223,7 @@ export function brotliCompress(data: ByteInput, opts?: BrotliCompressionOptions)
  * @internal
  */
 export function brotliDecompress(data: ByteInput): Uint8Array {
-  const decoder = new BrotliDecompressor();
+  const decoder = new BrotliDecompressor(DEFAULT_MAX_DECOMPRESS_BYTES);
   return collectBrotliTransform(decoder, [data]);
 }
 abstract class BrotliCodec extends AbstractCompressionTransform {
@@ -454,6 +455,9 @@ export class BrotliDecompressor extends BrotliCodec {
    * @internal
    */
   #brotli = requireBrotliDecoder();
+  #maxOutputBytes: number;
+  #limitName: 'maxOutputBytes' | 'expectedOutputBytes';
+  #outputBytes = 0;
   /**
    * Create a streaming Brotli decompressor.
    *
@@ -465,10 +469,15 @@ export class BrotliDecompressor extends BrotliCodec {
    * const decompressor = new BrotliDecompressor();
    * ```
    */
-  constructor() {
+  constructor(
+    maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+    limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+  ) {
     const state = requireBrotliDecoder().symbols.BrotliDecoderCreateInstance(null, null, null);
     if (!state) throw new Error('BrotliDecoderCreateInstance failed');
     super(state);
+    this.#maxOutputBytes = maxOutputBytes;
+    this.#limitName = limitName;
   }
   /**
    * Feed one compressed chunk to the decoder.
@@ -516,7 +525,15 @@ export class BrotliDecompressor extends BrotliCodec {
         null,
       );
       const produced = CHUNK - Number(dvAO.getBigUint64(0, true));
-      if (produced > 0) parts.push(new Uint8Array(outBuf, 0, produced).slice());
+      if (produced > 0) {
+        if (produced > this.#maxOutputBytes - this.#outputBytes) {
+          throw new RangeError(
+            `Decompressed output exceeds ${this.#limitName} (${this.#maxOutputBytes})`,
+          );
+        }
+        this.#outputBytes += produced;
+        parts.push(new Uint8Array(outBuf, 0, produced).slice());
+      }
       if (result === BROTLI_DECODER_RESULT_SUCCESS) {
         remaining = Number(dvAI.getBigUint64(0, true));
         if (remaining > 0) {
