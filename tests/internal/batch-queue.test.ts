@@ -148,4 +148,23 @@ describe('BatchQueue<T>', () => {
     t.equal(queue.size, 0);
     await queue.shutdown();
   });
+
+  it('drops post-shutdown enqueues without re-arming timers or calling the exporter', async (t) => {
+    const exported: number[][] = [];
+    const queue = new BatchQueue<number>(
+      async (batch) => {
+        exported.push(batch);
+      },
+      { scheduledDelayMillis: 15, maxExportBatchSize: 4 },
+    );
+
+    t.equal(queue.enqueue(1), true);
+    await queue.shutdown();
+    t.deepEqual(exported, [[1]]);
+
+    t.equal(queue.enqueue(2), false, 'post-shutdown enqueue is rejected');
+    t.equal(queue.size, 0, 'post-shutdown item is not buffered');
+    await delay(40);
+    t.deepEqual(exported, [[1]], 'no timer fired or exporter called after shutdown');
+  });
 });

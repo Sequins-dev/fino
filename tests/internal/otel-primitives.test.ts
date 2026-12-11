@@ -10,6 +10,9 @@ import {
 } from 'internal:diagnostics';
 import { createProviderSlot } from 'internal:opentelemetry/context';
 import { MetricAggregator } from 'internal:opentelemetry/metrics';
+import { postOtlp, signalUrl, type OtlpTransportConfig } from 'internal:opentelemetry/exporters';
+import { TracerProvider } from 'internal:opentelemetry/traces';
+import { topic } from 'fino:context/topic';
 import {
   DnsInstrumentation,
   SocketInstrumentation,
@@ -302,5 +305,148 @@ describe('bytes helpers and condensed instrumentation exports', () => {
       'runtime.request_hop': 2,
     });
     t.deepEqual(requestAttributes({}), {});
+  });
+});
+
+describe('OTLP HTTP transport and Span lifecycle reliability', () => {
+  it('signalUrl appends signal path to proxy URLs containing /v1/ while preserving explicit signal paths', (t) => {
+    const empty = { traces: undefined, logs: undefined, metrics: undefined };
+    t.equal(
+      signalUrl('https://gw.internal/v1/otel', empty, 'metrics'),
+      'https://gw.internal/v1/otel/v1/metrics',
+    );
+    t.equal(
+      signalUrl('https://gw.internal/v1/otel/', empty, 'logs'),
+      'https://gw.internal/v1/otel/v1/logs',
+    );
+    t.equal(
+      signalUrl('https://gw.internal/v1/otel?tenant=acme', empty, 'traces'),
+      'https://gw.internal/v1/otel/v1/traces?tenant=acme',
+    );
+    t.equal(
+      signalUrl('http://localhost:4318/v1/traces', empty, 'traces'),
+      'http://localhost:4318/v1/traces',
+    );
+    t.equal(
+      signalUrl('http://localhost:4318/v1/metrics', empty, 'metrics'),
+      'http://localhost:4318/v1/metrics',
+    );
+    t.equal(
+      signalUrl('http://localhost:4318/v1/logs', empty, 'logs'),
+      'http://localhost:4318/v1/logs',
+    );
+    t.equal(
+      signalUrl(
+        'https://gw.internal/v1/otel',
+        { ...empty, metrics: 'https://custom/m' },
+        'metrics',
+      ),
+      'https://custom/m',
+    );
+  });
+
+  it('postOtlp aborts in-flight fetch immediately when shutdownSignal fires', async (t) => {
+    const origFetch = globalThis.fetch;
+    let observedSignal: AbortSignal | undefined;
+    let fetchAborted = false;
+    let notifyStarted = () => {};
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      notifyStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        if (observedSignal?.aborted) {
+          fetchAborted = true;
+          reject(observedSignal.reason ?? new Error('aborted'));
+          return;
+        }
+        observedSignal?.addEventListener(
+          'abort',
+          () => {
+            fetchAborted = true;
+            reject(observedSignal?.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    }) as typeof globalThis.fetch;
+
+    try {
+      for (const timeoutMillis of [0, 60_000]) {
+        fetchAborted = false;
+        observedSignal = undefined;
+        let isShutdown = false;
+        const started = new Promise<void>((resolve) => {
+          notifyStarted = resolve;
+        });
+        const shutdownController = new AbortController();
+        const cfg: OtlpTransportConfig = {
+          baseEndpoint: 'http://127.0.0.1:4318',
+          signalEndpoints: { traces: undefined, logs: undefined, metrics: undefined },
+          headers: {},
+          timeoutMillis,
+          compression: null,
+          retry: { maxAttempts: 1, initialBackoffMillis: 0 },
+          onError: null,
+          onPartialSuccess: null,
+          onRequest: null,
+          onResponse: null,
+          isShutdown: () => isShutdown,
+          shutdownSignal: shutdownController.signal,
+        };
+        const pending = postOtlp(cfg, 'traces', '{}', 'application/json');
+        await started;
+        t.ok(observedSignal, `fetch received AbortSignal (timeoutMillis=${timeoutMillis})`);
+        isShutdown = true;
+        shutdownController.abort(new Error('exporter shutdown'));
+        const result = await pending;
+        t.equal(
+          fetchAborted,
+          true,
+          `in-flight fetch aborted on shutdown (timeoutMillis=${timeoutMillis})`,
+        );
+        t.equal(result.code, 'failure');
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('Span ignores all mutators after end()', (t) => {
+    const scope = `otel-post-end-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const provider = new TracerProvider();
+    const tracer = provider.getTracer(scope);
+    const phases = ['attribute', 'event', 'link', 'status', 'rename'] as const;
+    const seen: string[] = [];
+    const unsubs = phases.map((phase) => {
+      const ch = topic(`otel:trace:${scope}:${phase}`);
+      const handle = ch.subscribe(() => {
+        seen.push(phase);
+      });
+      return () => handle.dispose();
+    });
+
+    try {
+      const span = tracer.startSpan('initial.op');
+      span.setAttribute('before', 1);
+      t.equal(span.isRecording(), true);
+      t.deepEqual(seen, ['attribute']);
+
+      span.end();
+      t.equal(span.isRecording(), false);
+      seen.length = 0;
+
+      span.setAttribute('after', 2);
+      span.setAttributes({ a: 1, b: 2 });
+      span.addEvent('post.event', { k: 'v' });
+      span.addLink({ traceId: TRACE_ID, spanId: SPAN_ID }, { rel: 'after' });
+      span.setStatus({ code: 'ERROR', message: 'too late' });
+      span.recordException(new Error('late boom'));
+      span.updateName('renamed.after.end');
+      span.updateName('');
+
+      t.deepEqual(seen, [], 'no mutation records published after span.end()');
+    } finally {
+      for (const unsub of unsubs) unsub();
+    }
   });
 });

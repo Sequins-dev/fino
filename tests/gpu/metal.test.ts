@@ -6,6 +6,7 @@
 import { describe, it } from 'fino:test/test';
 import { arch, env, os } from 'fino:process';
 import { openMetalDriver } from 'internal:gpu/metal';
+import { readCommandBufferFailure } from 'internal:metal/submit';
 import { layoutOf, programFor } from 'internal:gpu/cache';
 import { driverConformance, neg } from './conformance.ts';
 
@@ -58,5 +59,77 @@ describe('metal driver', () => {
     t.throws(() => driver.createBuffer(16), /allocation failed/);
     await driver.dispose();
     t.equal(closed.at(-1), 'release', 'the device is released last');
+  });
+
+  it('extracts Metal command buffer failure descriptions inside an autorelease pool', (t) => {
+    const handle = new ArrayBuffer(8);
+    const errHandle = new ArrayBuffer(8);
+    const descHandle = new ArrayBuffer(8);
+    const utf8Handle = new ArrayBuffer(8);
+    const encoded = new TextEncoder().encode('GPU timeout (code 2)');
+    let inPool = false;
+    let poolEntries = 0;
+    let poolExits = 0;
+    const calledInPool: string[] = [];
+
+    const withPool = <T>(fn: () => T): T => {
+      poolEntries++;
+      inPool = true;
+      try {
+        return fn();
+      } finally {
+        inPool = false;
+        poolExits++;
+      }
+    };
+
+    const message = readCommandBufferFailure(handle, {
+      withPool,
+      readError: () => {
+        calledInPool.push(`error:${inPool}`);
+        return errHandle;
+      },
+      readDescription: () => {
+        calledInPool.push(`description:${inPool}`);
+        return descHandle;
+      },
+      readStatus: () => 5,
+      readEncodedLength: () => {
+        calledInPool.push(`length:${inPool}`);
+        return encoded.byteLength;
+      },
+      readUtf8: () => {
+        calledInPool.push(`utf8:${inPool}`);
+        return utf8Handle;
+      },
+      copyBytes: (_data, length) => {
+        calledInPool.push(`copy:${inPool}`);
+        return encoded.subarray(0, length);
+      },
+    });
+
+    t.equal(message, 'GPU timeout (code 2)');
+    t.equal(poolEntries, 1);
+    t.equal(poolExits, 1);
+    t.deepEqual(calledInPool, [
+      'error:true',
+      'description:true',
+      'length:true',
+      'utf8:true',
+      'copy:true',
+    ]);
+
+    const statusFallback = readCommandBufferFailure(handle, {
+      withPool,
+      readError: () => null,
+      readDescription: () => null,
+      readStatus: () => 5,
+      readEncodedLength: () => 0,
+      readUtf8: () => null,
+      copyBytes: () => new Uint8Array(),
+    });
+    t.equal(statusFallback, 'status 5');
+    t.equal(poolEntries, 2);
+    t.equal(poolExits, 2);
   });
 });

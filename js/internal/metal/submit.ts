@@ -25,6 +25,36 @@ import type { NativeDispatch } from './memory.ts';
 /** `MTLCommandBufferStatusCompleted`; `Error` is 5. */
 const STATUS_COMPLETED = 4;
 
+/**
+ * Read a Metal command buffer's error description inside an autorelease pool.
+ *
+ * Accepts injectable Objective-C bindings so unit tests can verify autorelease
+ * pool framing and message decoding on every platform.
+ *
+ * @internal
+ */
+export function readCommandBufferFailure(
+  commandBuffer: ObjectHandle,
+  ops: {
+    withPool: <T>(fn: () => T) => T;
+    readError: (cb: ObjectHandle) => ObjectHandle | null;
+    readDescription: (error: ObjectHandle) => ObjectHandle | null;
+    readStatus: (cb: ObjectHandle) => number;
+    readEncodedLength: (description: ObjectHandle) => number;
+    readUtf8: (description: ObjectHandle) => ObjectHandle | null;
+    copyBytes: (data: ObjectHandle, length: number) => Uint8Array;
+  },
+): string {
+  return ops.withPool(() => {
+    const error = ops.readError(commandBuffer);
+    const description = error ? ops.readDescription(error) : null;
+    if (!description) return `status ${ops.readStatus(commandBuffer)}`;
+    const length = ops.readEncodedLength(description);
+    const data = ops.readUtf8(description);
+    return data ? new TextDecoder().decode(ops.copyBytes(data, length)) : 'unknown error';
+  });
+}
+
 /** Create a Realm-local adapter; the runtime and framework must already be loaded. */
 export function createSubmitter() {
   const objc = dlopen('/usr/lib/libobjc.A.dylib', {
@@ -70,14 +100,16 @@ export function createSubmitter() {
     MTLSize.set(value, 'depth', dims[2]);
     return value;
   };
-  const failure = (commandBuffer: ObjectHandle): string => {
-    const error = ptr(commandBuffer, names.error);
-    const description = error ? ptr(error, names.description) : null;
-    if (!description) return `status ${size(commandBuffer, names.status)}`;
-    const length = byteLength(description, names.encodedLength, 4);
-    const data = ptr(description, names.utf8);
-    return data ? new TextDecoder().decode(Pointer.copyFrom(data, length)) : 'unknown error';
-  };
+  const failure = (commandBuffer: ObjectHandle): string =>
+    readCommandBufferFailure(commandBuffer, {
+      withPool: withAutoreleasePool,
+      readError: (cb) => ptr(cb, names.error),
+      readDescription: (error) => ptr(error, names.description),
+      readStatus: (cb) => size(cb, names.status),
+      readEncodedLength: (description) => byteLength(description, names.encodedLength, 4),
+      readUtf8: (description) => ptr(description, names.utf8),
+      copyBytes: (data, length) => Pointer.copyFrom(data, length),
+    });
 
   function encode(commandBuffer: ObjectHandle, dispatches: readonly NativeDispatch[]) {
     const encoder = ptr(commandBuffer, names.encoder);

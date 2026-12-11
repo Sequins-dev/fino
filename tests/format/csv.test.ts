@@ -144,6 +144,16 @@ describe('fino:format/csv — stringify', () => {
   it('returns empty string for empty input', (t) => {
     t.equal(stringify([]), '');
   });
+  it('suppresses header row for records when header is false', (t) => {
+    const csv = stringify(
+      [
+        { a: 1, b: 2 },
+        { a: 3, b: 4 },
+      ],
+      { header: false, lineEnding: '\n' },
+    );
+    t.equal(csv, '1,2\n3,4\n');
+  });
 });
 describe('fino:format/csv — roundtrip', () => {
   it('roundtrips basic CSV', (t) => {
@@ -247,6 +257,35 @@ describe('fino:format/csv — parseStream', () => {
       for await (const _ of parseStream(src)) {
       }
     }, /closing quote|quoted field/i);
+  });
+  it('holds back trailing CR across chunk boundaries so split CRLF emits no bogus row', async (t) => {
+    const src = await chunks('a,b\r\n1,2\r\n', [4, 6]);
+    const rows: string[][] = [];
+    for await (const row of parseStream(src)) rows.push(row as string[]);
+    t.deepEqual(rows, [
+      ['a', 'b'],
+      ['1', '2'],
+    ]);
+
+    const srcHeader = await chunks('a,b\r\n1,2\r\n', [4, 6]);
+    const records: Record<string, string>[] = [];
+    for await (const row of parseStream(srcHeader, { header: true })) {
+      records.push(row as Record<string, string>);
+    }
+    t.deepEqual(records, [{ a: '1', b: '2' }]);
+
+    const srcBareCrEof = await chunks('a,b\r', [4]);
+    const bareRows: string[][] = [];
+    for await (const row of parseStream(srcBareCrEof)) bareRows.push(row as string[]);
+    t.deepEqual(bareRows, [['a', 'b']]);
+  });
+  it('skips comment lines containing unmatched quotes in parseStream', async (t) => {
+    const src = await chunks('# unmatched " quote\r\na,b\r\n1,2\r\n', [20, 11]);
+    const rows: Record<string, string>[] = [];
+    for await (const row of parseStream(src, { comment: '#', header: true })) {
+      rows.push(row as Record<string, string>);
+    }
+    t.deepEqual(rows, [{ a: '1', b: '2' }]);
   });
 });
 const FIXTURES_DIR = new URL('../fixtures/csv', import.meta.url).pathname;

@@ -556,7 +556,18 @@ export async function* parseStream(
   // Find the byte offset one past the end of the next complete row in `bytes`
   // starting at `start`. A row is complete when a newline is found outside a
   // quoted field. Returns -1 if no complete row exists yet (need more data).
-  function findRowEnd(bytes: Uint8Array, start: number): number {
+  function findRowEnd(bytes: Uint8Array, start: number, final = false): number {
+    if (commentCode !== -1 && start < bytes.length && bytes[start] === commentCode) {
+      for (let i = start + 1; i < bytes.length; i++) {
+        const b = bytes[i]!;
+        if (b === 13) {
+          if (i + 1 === bytes.length) return final ? i + 1 : -1;
+          return bytes[i + 1] === 10 ? i + 2 : i + 1;
+        }
+        if (b === 10) return i + 1;
+      }
+      return -1;
+    }
     let inQuote = false;
     for (let i = start; i < bytes.length; i++) {
       const b = bytes[i]!;
@@ -572,6 +583,7 @@ export async function* parseStream(
         if (b === quoteCode) {
           inQuote = true;
         } else if (b === 13) {
+          if (i + 1 === bytes.length) return final ? i + 1 : -1;
           return bytes[i + 1] === 10 ? i + 2 : i + 1;
         } else if (b === 10) {
           return i + 1;
@@ -651,13 +663,21 @@ export async function* parseStream(
     }
     tail = tail.slice(offset);
   }
-  // Last row (no trailing newline)
+  // Last row (no trailing newline or held-back trailing CR at EOF)
   if (tail.length > 0) {
-    const raw = parseRow(tail);
-    if (raw !== null) {
-      if (!headerConsumed) {
-      } else {
-        yield _emitStreamRow(raw, headers, relax, cast);
+    let offset = 0;
+    while (offset < tail.length) {
+      const rowEnd = findRowEnd(tail, offset, true);
+      const rowBytes = rowEnd === -1 ? tail.subarray(offset) : tail.subarray(offset, rowEnd);
+      offset = rowEnd === -1 ? tail.length : rowEnd;
+      const raw = parseRow(rowBytes);
+      if (raw !== null) {
+        if (!headerConsumed) {
+          headers = raw;
+          headerConsumed = true;
+        } else {
+          yield _emitStreamRow(raw, headers, relax, cast);
+        }
       }
     }
   }
@@ -746,7 +766,7 @@ export function stringify(
     headers = options.header as string[];
   }
   const parts: string[] = [];
-  if (headers) parts.push(_row(headers, delim, quote) + le);
+  if (headers && options.header !== false) parts.push(_row(headers, delim, quote) + le);
   for (const row of rows) {
     const fields = isObj
       ? headers!.map((h) => String((row as Record<string, unknown>)[h] ?? ''))

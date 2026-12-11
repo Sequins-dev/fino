@@ -197,4 +197,41 @@ describe('internal:tty/input decoding', () => {
     t.equal(writes.length, 2, 'mouse mode exited on close');
     t.equal(input.isRaw, false);
   });
+
+  it('clears pending read after a transient source error so subsequent reads succeed', async (t) => {
+    let calls = 0;
+    const source: TerminalInputSource = {
+      async read() {
+        calls++;
+        if (calls === 1) throw new Error('transient read error');
+        if (calls === 2) return { done: false, value: encoder.encode('a') };
+        if (calls === 3) return { done: false, value: encoder.encode('\x1B') };
+        if (calls === 4) throw new Error('transient error during pending escape');
+        if (calls === 5) return { done: false, value: encoder.encode('[A') };
+        return { done: true, value: undefined };
+      },
+    };
+
+    const input = new TuiInput({
+      source,
+      raw: false,
+      mouse: false,
+      escapeTimeoutMs: 50,
+    });
+
+    await t.rejects(() => input.read(), /transient read error/);
+    t.deepEqual(
+      await input.read(),
+      { type: 'key', key: 'a', text: 'a' },
+      'recovers after transient read error',
+    );
+    await t.rejects(() => input.read(), /transient error during pending escape/);
+    t.deepEqual(
+      await input.read(),
+      { type: 'key', key: 'up' },
+      'recovers after transient error during pending escape without leaking timer',
+    );
+    t.equal(await input.read(), null);
+    input.close();
+  });
 });

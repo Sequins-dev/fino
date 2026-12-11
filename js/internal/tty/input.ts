@@ -320,41 +320,51 @@ export class TuiInput {
     while (!this.#closed) {
       const queued = this.#queue.shift();
       if (queued) return queued;
-      this.#pendingRead ??= this.#source.read({ signal: this.#abortRead.signal });
+      const pending = (this.#pendingRead ??= this.#source.read({ signal: this.#abortRead.signal }));
       let result: ReadResult<Uint8Array>;
-      const read = this.#pendingRead.then(
-        (value) => ({ kind: 'read' as const, value }),
+      let settledByRead = false;
+      const read = pending.then(
+        (value) => {
+          settledByRead = true;
+          return { kind: 'read' as const, value };
+        },
         (error) => {
+          settledByRead = true;
           if (this.#closed) return { kind: 'closed' as const };
           throw error;
         },
       );
-      if (this.#decoder.hasPendingEscape) {
-        const hold = loopTimeout(this.#escapeTimeoutMs);
-        const settled = await Promise.race([
-          read,
-          hold.then(() => ({ kind: 'hold' as const })),
-          this.#closedPromise.then(() => ({ kind: 'closed' as const })),
-        ]);
-        if (settled.kind === 'closed') {
-          hold.cancel();
-          return null;
+      try {
+        if (this.#decoder.hasPendingEscape) {
+          const hold = loopTimeout(this.#escapeTimeoutMs);
+          try {
+            const settled = await Promise.race([
+              read,
+              hold.then(() => ({ kind: 'hold' as const })),
+              this.#closedPromise.then(() => ({ kind: 'closed' as const })),
+            ]);
+            if (settled.kind === 'closed') return null;
+            if (settled.kind === 'hold') {
+              this.#queue.push(...this.#decoder.flushEscape());
+              continue;
+            }
+            result = settled.value;
+          } finally {
+            hold.cancel();
+          }
+        } else {
+          const settled = await Promise.race([
+            read,
+            this.#closedPromise.then(() => ({ kind: 'closed' as const })),
+          ]);
+          if (settled.kind === 'closed') return null;
+          result = settled.value;
         }
-        if (settled.kind === 'hold') {
-          this.#queue.push(...this.#decoder.flushEscape());
-          continue;
+      } finally {
+        if ((settledByRead || this.#closed) && this.#pendingRead === pending) {
+          this.#pendingRead = null;
         }
-        hold.cancel();
-        result = settled.value;
-      } else {
-        const settled = await Promise.race([
-          read,
-          this.#closedPromise.then(() => ({ kind: 'closed' as const })),
-        ]);
-        if (settled.kind === 'closed') return null;
-        result = settled.value;
       }
-      this.#pendingRead = null;
       if (result.done) {
         const flushed = this.#decoder.flush();
         if (flushed.length === 0) return null;

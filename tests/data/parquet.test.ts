@@ -8,7 +8,9 @@ import { Field } from 'fino:data/arrow';
 import { zstdAvailable, snappyAvailable } from 'fino:compress';
 import { readFileMetaData, readPageHeader, writePageHeader } from 'internal:data/parquet/metadata';
 import {
+  decodeByteStreamSplit,
   decodeDeltaBinaryPacked,
+  decodeDeltaByteArray,
   decodeDeltaLengthByteArray,
   encodeDeltaBinaryPacked,
   encodeDeltaLengthByteArray,
@@ -600,6 +602,46 @@ describe('parquet page decoder errors', () => {
     t.throws(
       () => decodeDeltaBinaryPacked(page, 2),
       (e) => e instanceof ThriftError && /bit width 65/.test(String(e)),
+    );
+  });
+
+  it('rejects malformed delta headers, invalid prefix lengths, and truncated BYTE_STREAM_SPLIT pages', (t) => {
+    // miniblocks = 0
+    t.throws(
+      () => decodeDeltaBinaryPacked(new Uint8Array([0x80, 0x01, 0, 1, 0]), 1),
+      /DELTA_BINARY_PACKED header/i,
+    );
+    // blockSize = 0
+    t.throws(
+      () => decodeDeltaBinaryPacked(new Uint8Array([0, 4, 1, 0]), 1),
+      /DELTA_BINARY_PACKED header/i,
+    );
+    // blockSize not divisible by miniblocks (10 % 4 !== 0)
+    t.throws(
+      () => decodeDeltaBinaryPacked(new Uint8Array([10, 4, 1, 0]), 1),
+      /DELTA_BINARY_PACKED header/i,
+    );
+
+    // DELTA_BYTE_ARRAY with prefixLen (5) > prev.byteLength (0) on first element
+    const badPrefix = encodeDeltaBinaryPacked([5]);
+    const suffixLens = encodeDeltaBinaryPacked([1]);
+    const deltaBytes = new Uint8Array(badPrefix.byteLength + suffixLens.byteLength + 1);
+    deltaBytes.set(badPrefix, 0);
+    deltaBytes.set(suffixLens, badPrefix.byteLength);
+    deltaBytes[badPrefix.byteLength + suffixLens.byteLength] = 0x41;
+    t.throws(() => decodeDeltaByteArray(deltaBytes, 1), /invalid DELTA_BYTE_ARRAY prefix length/i);
+
+    // DELTA_BYTE_ARRAY with negative prefixLen
+    const negPrefix = encodeDeltaBinaryPacked([-1]);
+    const deltaNeg = new Uint8Array(negPrefix.byteLength + suffixLens.byteLength + 1);
+    deltaNeg.set(negPrefix, 0);
+    deltaNeg.set(suffixLens, negPrefix.byteLength);
+    t.throws(() => decodeDeltaByteArray(deltaNeg, 1), /invalid DELTA_BYTE_ARRAY prefix length/i);
+
+    // BYTE_STREAM_SPLIT with fewer bytes than count * width (need 2 * 4 = 8, got 5)
+    t.throws(
+      () => decodeByteStreamSplit(new Uint8Array(5), 2, PType.FLOAT),
+      /truncated BYTE_STREAM_SPLIT page/i,
     );
   });
 });

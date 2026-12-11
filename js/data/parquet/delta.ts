@@ -83,12 +83,27 @@ function bitsFor(value: bigint): number {
  *
  * @internal
  */
+function validateDeltaGeometry(blockSize: number, miniblocks: number): number {
+  if (
+    !Number.isSafeInteger(blockSize) ||
+    !Number.isSafeInteger(miniblocks) ||
+    blockSize <= 0 ||
+    miniblocks <= 0 ||
+    blockSize % miniblocks !== 0
+  ) {
+    throw new Error(
+      `parquet: invalid DELTA_BINARY_PACKED header (blockSize=${blockSize}, miniblocks=${miniblocks})`,
+    );
+  }
+  return blockSize / miniblocks;
+}
+
 export function decodeDeltaBinaryPacked(bytes: Uint8Array, count: number): bigint[] {
   const r = new ThriftReader(bytes);
   const blockSize = r.readVarUint();
   const miniblocks = r.readVarUint();
   const totalCount = r.readVarUint();
-  const valuesPerMiniblock = blockSize / miniblocks;
+  const valuesPerMiniblock = validateDeltaGeometry(blockSize, miniblocks);
   const out: bigint[] = [];
   if (totalCount === 0) return out;
   let value = r.readBigZigZag();
@@ -197,8 +212,19 @@ export function encodeDeltaBinaryPacked(values: (number | bigint)[]): Uint8Array
 export function decodeDeltaLengthByteArray(bytes: Uint8Array, count: number): Uint8Array[] {
   const r = new ThriftReader(bytes);
   const lengths = decodeDeltaHeaderInline(r, count);
+  if (lengths.length < count) {
+    throw new Error(
+      `parquet: DELTA_LENGTH_BYTE_ARRAY length stream truncated (expected ${count}, got ${lengths.length})`,
+    );
+  }
   const out: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) out.push(r.readBytes(Number(lengths[i]!)).slice());
+  for (let i = 0; i < count; i++) {
+    const len = Number(lengths[i]!);
+    if (!Number.isSafeInteger(len) || len < 0) {
+      throw new Error(`parquet: invalid DELTA_LENGTH_BYTE_ARRAY length ${len}`);
+    }
+    out.push(r.readBytes(len).slice());
+  }
   return out;
 }
 /**
@@ -233,7 +259,7 @@ function decodeDeltaHeaderInline(r: ByteReader, count: number): bigint[] {
   const blockSize = r.readVarUint();
   const miniblocks = r.readVarUint();
   const totalCount = r.readVarUint();
-  const valuesPerMiniblock = blockSize / miniblocks;
+  const valuesPerMiniblock = validateDeltaGeometry(blockSize, miniblocks);
   const out: bigint[] = [];
   if (totalCount === 0) return out;
   let value = r.readBigZigZag();
@@ -280,11 +306,24 @@ export function decodeDeltaByteArray(bytes: Uint8Array, count: number): Uint8Arr
   const r = new ThriftReader(bytes);
   const prefixLengths = decodeDeltaHeaderInline(r, count);
   const suffixLengths = decodeDeltaHeaderInline(r, count);
+  if (prefixLengths.length < count || suffixLengths.length < count) {
+    throw new Error(
+      `parquet: DELTA_BYTE_ARRAY length stream truncated (expected ${count}, got ${prefixLengths.length}/${suffixLengths.length})`,
+    );
+  }
   const out: Uint8Array[] = [];
   let prev = new Uint8Array(0);
   for (let i = 0; i < count; i++) {
     const prefixLen = Number(prefixLengths[i]!);
     const suffixLen = Number(suffixLengths[i]!);
+    if (!Number.isSafeInteger(prefixLen) || prefixLen < 0 || prefixLen > prev.byteLength) {
+      throw new Error(
+        `parquet: invalid DELTA_BYTE_ARRAY prefix length ${prefixLen} (previous value length is ${prev.byteLength})`,
+      );
+    }
+    if (!Number.isSafeInteger(suffixLen) || suffixLen < 0) {
+      throw new Error(`parquet: invalid DELTA_BYTE_ARRAY suffix length ${suffixLen}`);
+    }
     const suffix = r.readBytes(suffixLen);
     const value = new Uint8Array(prefixLen + suffixLen);
     value.set(prev.subarray(0, prefixLen), 0);
@@ -382,7 +421,19 @@ export function decodeByteStreamSplit(
   typeLength?: number,
 ): unknown[] {
   const width = elementWidth(physicalType, typeLength);
-  const reassembled = new Uint8Array(count * width);
+  if (width <= 0) {
+    throw new Error(`parquet: invalid BYTE_STREAM_SPLIT element width ${width}`);
+  }
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error(`parquet: invalid BYTE_STREAM_SPLIT value count ${count}`);
+  }
+  const needed = count * width;
+  if (bytes.byteLength < needed) {
+    throw new Error(
+      `parquet: truncated BYTE_STREAM_SPLIT page (need ${needed} bytes, got ${bytes.byteLength})`,
+    );
+  }
+  const reassembled = new Uint8Array(needed);
   for (let b = 0; b < width; b++) {
     for (let i = 0; i < count; i++) reassembled[i * width + b] = bytes[b * count + i]!;
   }
