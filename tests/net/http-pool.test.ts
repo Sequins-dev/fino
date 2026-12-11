@@ -6,7 +6,15 @@
  */
 import { describe, it } from 'fino:test/test';
 import { serve, serveHttp } from 'fino:net/http/server';
-import { Socket } from 'fino:net/socket';
+import {
+  AF_INET,
+  SOCK_DGRAM,
+  Socket,
+  bind,
+  close as closeSocket,
+  getsockname,
+  socket,
+} from 'fino:net/socket';
 import { TlsSocket } from 'fino:net/tls';
 import { h2Available } from '../../js/net/http/h2.ts';
 import { createPoolEntry } from '../../js/internal/net/http/pool.ts';
@@ -1293,6 +1301,12 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
       await _resetFetchAltSvc();
       _setFetchH3HandshakeTimeoutForTest(50);
       let tlsRequests = 0;
+      // Hold an ephemeral UDP port that never replies to QUIC Initial packets
+      // (avoiding WHATWG blocked ports like :9, which Alt-Svc rejects outright).
+      const silentUdp = socket(AF_INET, SOCK_DGRAM, 0);
+      bind(silentUdp, { family: 'ipv4', ip: '127.0.0.1', port: 0 });
+      const silentAddr = getsockname(silentUdp);
+      const silentPort = 'port' in silentAddr ? silentAddr.port : 0;
       const tls = serveHttp(
         {
           port: 0,
@@ -1305,7 +1319,9 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
           headersTimeoutMs: 25,
         },
         async () =>
-          new Response(`tls:${++tlsRequests}`, { headers: { 'alt-svc': 'h3=":9"; ma=60' } }),
+          new Response(`tls:${++tlsRequests}`, {
+            headers: { 'alt-svc': `h3=":${silentPort}"; ma=60` },
+          }),
       );
       const origin = httpsOrigin(tls.port);
       try {
@@ -1345,6 +1361,7 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
         await _resetFetchAltSvc();
         await _resetFetchH2Pool();
         await tls.close();
+        closeSocket(silentUdp);
       }
     },
   );
