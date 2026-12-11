@@ -312,9 +312,15 @@ export class QuicAddressValidationCache {
  */
 export class CidRoutingTable<T = QuicConnection> {
   #entries = new Map<string, T>();
+  #lengthCounts = new Map<number, number>();
   /** Associate a connection ID (bytes or hex) with a value. */
   add(cid: Uint8Array | string, value: T): void {
-    this.#entries.set(cidKey(cid), value);
+    const key = cidKey(cid);
+    if (!this.#entries.has(key)) {
+      const klen = key.length;
+      this.#lengthCounts.set(klen, (this.#lengthCounts.get(klen) ?? 0) + 1);
+    }
+    this.#entries.set(key, value);
   }
   /** Look up the value routed to by a connection ID, or `undefined`. */
   get(cid: Uint8Array | string): T | undefined {
@@ -322,11 +328,29 @@ export class CidRoutingTable<T = QuicConnection> {
   }
   /** Remove a connection ID's route; returns whether an entry existed. */
   delete(cid: Uint8Array | string): boolean {
-    return this.#entries.delete(cidKey(cid));
+    const key = cidKey(cid);
+    const removed = this.#entries.delete(key);
+    if (removed) {
+      const klen = key.length;
+      const next = (this.#lengthCounts.get(klen) ?? 1) - 1;
+      if (next <= 0) this.#lengthCounts.delete(klen);
+      else this.#lengthCounts.set(klen, next);
+    }
+    return removed;
   }
   /** Drop every route, for example when the endpoint closes. */
   clear(): void {
     this.#entries.clear();
+    this.#lengthCounts.clear();
+  }
+  /**
+   * Byte length shared by every active CID in this table, or `null` when empty
+   * or mixed-length. Enables fixed-offset 1-RTT DCID lookup without FFI.
+   */
+  get uniformByteLength(): number | null {
+    if (this.#lengthCounts.size !== 1) return null;
+    const hexLen = this.#lengthCounts.keys().next().value;
+    return hexLen !== undefined && hexLen > 0 ? hexLen >>> 1 : null;
   }
 }
 /**
@@ -414,6 +438,8 @@ export class QuicEndpoint extends EventTarget {
   #vcidScratchPtr = new Uint8Array(8);
   #vcidDcidPtrView = new Uint8Array(this.#vcidScratch, VERSION_CID_DCID, 8);
   #dcidScratch = new Uint8Array(NGTCP2_MAX_CIDLEN);
+  #receiveBatchDepth = 0;
+  #deferredTimerConnections = new Set<QuicConnection>();
   #clientBindAddress?: QuicAddress | undefined;
   #closed = false;
   #createdAt = Date.now();
@@ -953,7 +979,36 @@ export class QuicEndpoint extends EventTarget {
       );
       return connection;
     }
-    await connection[quicConnectionInternals.waitHandshake]();
+    const connectSignal = (
+      options as {
+        signal?: {
+          aborted?: boolean;
+          reason?: unknown;
+          addEventListener?: (t: string, fn: () => void, o?: { once?: boolean }) => void;
+          removeEventListener?: (t: string, fn: () => void) => void;
+        };
+      }
+    ).signal;
+    if (connectSignal?.aborted) {
+      void connection.close().catch(() => {});
+      throw connectSignal.reason;
+    }
+    const onConnectAbort =
+      connectSignal === undefined
+        ? null
+        : () => {
+            void connection.close().catch(() => {});
+          };
+    if (onConnectAbort !== null) {
+      connectSignal!.addEventListener?.('abort', onConnectAbort, { once: true });
+    }
+    try {
+      await connection[quicConnectionInternals.waitHandshake]();
+    } finally {
+      if (onConnectAbort !== null) {
+        connectSignal!.removeEventListener?.('abort', onConnectAbort);
+      }
+    }
     if (earlyDataRejectReason !== null) {
       const reason = earlyDataRejectReason;
       this.#runtime.setTimer(0, () =>
@@ -1254,6 +1309,24 @@ export class QuicEndpoint extends EventTarget {
       this.#rejectedInitialCids.delete(oldest);
     }
   }
+  [quicEndpointInternals.beginReceiveBatch](): void {
+    this.#receiveBatchDepth++;
+  }
+  [quicEndpointInternals.endReceiveBatch](): void {
+    if (this.#receiveBatchDepth <= 0) return;
+    this.#receiveBatchDepth--;
+    if (this.#receiveBatchDepth === 0 && this.#deferredTimerConnections.size > 0) {
+      for (const conn of this.#deferredTimerConnections) {
+        conn[quicConnectionInternals.flushDeferredTimer]();
+      }
+      this.#deferredTimerConnections.clear();
+    }
+  }
+  [quicEndpointInternals.deferTimer](conn: QuicConnection): boolean {
+    if (this.#receiveBatchDepth <= 0) return false;
+    this.#deferredTimerConnections.add(conn);
+    return true;
+  }
   [quicEndpointInternals.handleDatagram](
     listener: QuicListener | null,
     transportOrFd: QuicDatagramTransport | number,
@@ -1285,6 +1358,45 @@ export class QuicEndpoint extends EventTarget {
       }
     }
     if (packet.byteLength === 0) return;
+    // Fast path: 1-RTT Short Header packets ((byte0 & 0x80) === 0) carry the
+    // DCID at fixed offset 1..1+cidLen, avoiding ngtcp2_pkt_decode_version_cid
+    // FFI when all active CIDs share one byte length.
+    if ((packet[0]! & 128) === 0) {
+      const uniformCidLen = this.cidTable.uniformByteLength;
+      if (uniformCidLen !== null && packet.byteLength >= 1 + uniformCidLen) {
+        const fastKey = cidKey(packet.subarray(1, 1 + uniformCidLen));
+        if (this.#rejectedInitialCids.has(fastKey)) return;
+        const fastExisting = this.cidTable.get(fastKey);
+        if (fastExisting !== undefined) {
+          if (
+            decodedRemoteAddress === undefined &&
+            !needsSourceAddress &&
+            fastExisting[quicConnectionInternals.canReceiveWithoutDecodedAddress]()
+          ) {
+            fastExisting[quicConnectionInternals.receivePacket](
+              packet,
+              fastExisting.remoteAddress,
+              localAddress,
+              transport,
+              packetEcn,
+              pathMetadata,
+            );
+            return;
+          }
+          const routedRemoteAddress = decodeRemoteAddress();
+          if (routedRemoteAddress === null) return;
+          fastExisting[quicConnectionInternals.receivePacket](
+            packet,
+            routedRemoteAddress,
+            localAddress,
+            transport,
+            packetEcn,
+            pathMetadata,
+          );
+          return;
+        }
+      }
+    }
     if (
       listener !== null &&
       packet.byteLength < 1200 &&

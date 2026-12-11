@@ -8,10 +8,10 @@
  *
  * @internal
  */
-import { Scanner } from '../../parsing/scanner.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 import { formatIPv6, ipv6ToPtrName, isIpv4Literal, isIpv6Literal } from 'internal:net/address';
 import { encodeIdnaLabel } from 'internal:net/punycode';
+import { pooledRandomUint32 } from 'internal:security/random-pool';
 import type { DnsRecordData, DnsResourceRecord, DnsResponse, DnsServer } from '../../net/dns.ts';
 
 const QTYPE_A = 1;
@@ -81,11 +81,10 @@ export function _parseResolvConf(text: string): DnsServer[] {
 }
 
 export function _randomQueryId(): number {
-  const bytes = new Uint16Array(1);
-  do {
-    crypto.getRandomValues(bytes);
-  } while (bytes[0] === 0);
-  return bytes[0]!;
+  while (true) {
+    const id = pooledRandomUint32() & 0xffff;
+    if (id !== 0) return id;
+  }
 }
 
 export function _encodeName(name: string): Uint8Array {
@@ -152,35 +151,37 @@ export function _decodeName(
   name: string;
   nextOffset: number;
 } {
+  const msgLen = msg.byteLength;
   const parts: string[] = [];
-  const scanner = new Scanner(msg, { format: 'dns' });
-  const seen = new Set<number>();
+  let pos = startOffset;
   let hops = 0;
   let endOffset = -1;
-  scanner.jump(startOffset);
   while (true) {
-    if (scanner.remainingBytes < 1) throw new Error('DNS: truncated name');
-    const labelOffset = scanner.offset;
-    if (seen.has(labelOffset)) throw new Error('DNS: compression pointer loop detected');
-    seen.add(labelOffset);
-    const len = scanner.readU8();
+    if (pos >= msgLen) throw new Error('DNS: truncated name');
+    const len = msg[pos++]!;
     if ((len & 192) === 192) {
-      if (scanner.remainingBytes < 1) throw new Error('DNS: truncated compression pointer');
-      const lo = scanner.readU8();
-      if (endOffset === -1) endOffset = scanner.offset;
-      if (hops++ > 128) throw new Error('DNS: compression pointer loop detected');
+      if (pos >= msgLen) throw new Error('DNS: truncated compression pointer');
+      const lo = msg[pos++]!;
+      if (endOffset === -1) endOffset = pos;
       const pointer = ((len & 63) << 8) | lo;
-      if (pointer >= msg.length) throw new Error('DNS: compression pointer out of range');
-      scanner.jump(pointer);
+      if (pointer >= msgLen) throw new Error('DNS: compression pointer out of range');
+      if (pointer === pos - 2 || ++hops > 128) {
+        throw new Error('DNS: compression pointer loop detected');
+      }
+      pos = pointer;
       continue;
     }
     if ((len & 192) !== 0) throw new Error('DNS: invalid label length');
     if (len === 0) {
-      if (endOffset === -1) endOffset = scanner.offset;
+      if (endOffset === -1) endOffset = pos;
       break;
     }
-    if (scanner.remainingBytes < len) throw new Error('DNS: truncated label');
-    parts.push(scanner.eatText(len, 'utf-8'));
+    if (pos + len > msgLen) throw new Error('DNS: truncated label');
+    parts.push(decodeUtf8(msg.subarray(pos, pos + len)));
+    pos += len;
+    if (hops > 0 && ++hops > 128) {
+      throw new Error('DNS: compression pointer loop detected');
+    }
   }
   return { name: parts.join('.'), nextOffset: endOffset };
 }
@@ -208,25 +209,25 @@ function decodeTypeBitmap(bytes: Uint8Array): number[] {
 
 function parseResourceRecord(
   msg: Uint8Array,
+  view: DataView,
   offset: number,
 ): {
   record: DnsResourceRecord;
+  rawClass: number;
   nextOffset: number;
 } {
   const { name, nextOffset: afterName } = _decodeName(msg, offset);
-  const scanner = new Scanner(msg, { format: 'dns' });
-  scanner.jump(afterName);
-  if (scanner.remainingBytes < 10) throw new Error('DNS: truncated resource record header');
-  const type = scanner.readU16BEField('resource record type');
-  const rawClass = scanner.readU16BEField('resource record class');
+  if (afterName + 10 > msg.byteLength) throw new Error('DNS: truncated resource record header');
+  const type = view.getUint16(afterName, false);
+  const rawClass = view.getUint16(afterName + 2, false);
   const classCode = rawClass & 0x7fff;
   const cacheFlush = (rawClass & 0x8000) !== 0;
-  const ttl = scanner.readU32BEField('resource record ttl');
-  const rdlength = scanner.readU16BEField('resource record data length');
-  const rdataStart = scanner.offset;
+  const ttl = view.getUint32(afterName + 4, false);
+  const rdlength = view.getUint16(afterName + 8, false);
+  const rdataStart = afterName + 10;
   const rdataEnd = rdataStart + rdlength;
-  if (rdataEnd > msg.length) throw new Error('DNS: truncated resource record data');
-  const rawData = msg.slice(rdataStart, rdataEnd);
+  if (rdataEnd > msg.byteLength) throw new Error('DNS: truncated resource record data');
+  const rawData = msg.subarray(rdataStart, rdataEnd);
   let data: DnsRecordData;
   switch (type) {
     case QTYPE_A:
@@ -249,8 +250,7 @@ function parseResourceRecord(
     }
     case QTYPE_MX: {
       if (rdlength < 3) throw new Error('DNS: truncated MX record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
-      const priority = rdata.readU16BEField('MX priority');
+      const priority = view.getUint16(rdataStart, false);
       const decoded = _decodeName(msg, rdataStart + 2);
       if (decoded.nextOffset > rdataEnd) {
         throw new Error('DNS: MX exchange name exceeds record data length');
@@ -262,8 +262,7 @@ function parseResourceRecord(
       const strings: string[] = [];
       let pos = rdataStart;
       while (pos < rdataEnd) {
-        const slen = msg[pos++];
-        if (slen === undefined) break;
+        const slen = msg[pos++]!;
         if (pos + slen > rdataEnd) throw new Error('DNS: truncated TXT record data');
         strings.push(decodeUtf8(msg.subarray(pos, pos + slen)));
         pos += slen;
@@ -276,24 +275,22 @@ function parseResourceRecord(
       if (afterMname > rdataEnd) throw new Error('DNS: truncated SOA record data');
       const { name: rname, nextOffset: afterRname } = _decodeName(msg, afterMname);
       if (afterRname + 20 > rdataEnd) throw new Error('DNS: truncated SOA record data');
-      const soa = new Scanner(msg.subarray(afterRname, rdataEnd), { format: 'dns' });
       data = {
         nsname: mname,
         hostmaster: rname,
-        serial: soa.readU32BEField('SOA serial'),
-        refresh: soa.readU32BEField('SOA refresh'),
-        retry: soa.readU32BEField('SOA retry'),
-        expire: soa.readU32BEField('SOA expire'),
-        minttl: soa.readU32BEField('SOA minimum ttl'),
+        serial: view.getUint32(afterRname, false),
+        refresh: view.getUint32(afterRname + 4, false),
+        retry: view.getUint32(afterRname + 8, false),
+        expire: view.getUint32(afterRname + 12, false),
+        minttl: view.getUint32(afterRname + 16, false),
       };
       break;
     }
     case QTYPE_SRV: {
       if (rdlength < 7) throw new Error('DNS: truncated SRV record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
-      const priority = rdata.readU16BEField('SRV priority');
-      const weight = rdata.readU16BEField('SRV weight');
-      const port = rdata.readU16BEField('SRV port');
+      const priority = view.getUint16(rdataStart, false);
+      const weight = view.getUint16(rdataStart + 2, false);
+      const port = view.getUint16(rdataStart + 4, false);
       const decoded = _decodeName(msg, rdataStart + 6);
       if (decoded.nextOffset > rdataEnd) {
         throw new Error('DNS: SRV target name exceeds record data length');
@@ -303,36 +300,33 @@ function parseResourceRecord(
     }
     case QTYPE_DS: {
       if (rdlength < 4) throw new Error('DNS: truncated DS record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
       data = {
-        keyTag: rdata.readU16BEField('DS key tag'),
-        algorithm: rdata.readU8(),
-        digestType: rdata.readU8(),
+        keyTag: view.getUint16(rdataStart, false),
+        algorithm: msg[rdataStart + 2]!,
+        digestType: msg[rdataStart + 3]!,
         digest: msg.slice(rdataStart + 4, rdataEnd),
       };
       break;
     }
     case QTYPE_DNSKEY: {
       if (rdlength < 4) throw new Error('DNS: truncated DNSKEY record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
       data = {
-        flags: rdata.readU16BEField('DNSKEY flags'),
-        protocol: rdata.readU8(),
-        algorithm: rdata.readU8(),
+        flags: view.getUint16(rdataStart, false),
+        protocol: msg[rdataStart + 2]!,
+        algorithm: msg[rdataStart + 3]!,
         publicKey: msg.slice(rdataStart + 4, rdataEnd),
       };
       break;
     }
     case QTYPE_RRSIG: {
       if (rdlength < 19) throw new Error('DNS: truncated RRSIG record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
-      const typeCovered = rdata.readU16BEField('RRSIG type covered');
-      const algorithm = rdata.readU8();
-      const labels = rdata.readU8();
-      const originalTtl = rdata.readU32BEField('RRSIG original ttl');
-      const expiration = rdata.readU32BEField('RRSIG expiration');
-      const inception = rdata.readU32BEField('RRSIG inception');
-      const keyTag = rdata.readU16BEField('RRSIG key tag');
+      const typeCovered = view.getUint16(rdataStart, false);
+      const algorithm = msg[rdataStart + 2]!;
+      const labels = msg[rdataStart + 3]!;
+      const originalTtl = view.getUint32(rdataStart + 4, false);
+      const expiration = view.getUint32(rdataStart + 8, false);
+      const inception = view.getUint32(rdataStart + 12, false);
+      const keyTag = view.getUint16(rdataStart + 16, false);
       const { name: signerName, nextOffset: afterSigner } = _decodeName(msg, rdataStart + 18);
       if (afterSigner > rdataEnd) throw new Error('DNS: truncated RRSIG signer name');
       data = {
@@ -356,99 +350,104 @@ function parseResourceRecord(
     }
     case QTYPE_NSEC3: {
       if (rdlength < 5) throw new Error('DNS: truncated NSEC3 record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
-      const hashAlgorithm = rdata.readU8();
-      const flags = rdata.readU8();
-      const iterations = rdata.readU16BEField('NSEC3 iterations');
-      const saltLength = rdata.readU8();
-      if (rdata.remainingBytes < saltLength + 1) throw new Error('DNS: truncated NSEC3 salt');
-      const salt = rdata.eatBytes(saltLength);
-      const hashLength = rdata.readU8();
-      if (rdata.remainingBytes < hashLength)
+      const hashAlgorithm = msg[rdataStart]!;
+      const flags = msg[rdataStart + 1]!;
+      const iterations = view.getUint16(rdataStart + 2, false);
+      const saltLength = msg[rdataStart + 4]!;
+      let pos = rdataStart + 5;
+      if (pos + saltLength + 1 > rdataEnd) throw new Error('DNS: truncated NSEC3 salt');
+      const salt = msg.slice(pos, pos + saltLength);
+      pos += saltLength;
+      const hashLength = msg[pos++]!;
+      if (pos + hashLength > rdataEnd) {
         throw new Error('DNS: truncated NSEC3 next hashed owner');
-      const nextHashedOwnerName = rdata.eatBytes(hashLength);
+      }
+      const nextHashedOwnerName = msg.slice(pos, pos + hashLength);
+      pos += hashLength;
       data = {
         hashAlgorithm,
         flags,
         iterations,
         salt,
         nextHashedOwnerName,
-        types: decodeTypeBitmap(msg.subarray(rdataStart + rdata.offset, rdataEnd)),
+        types: decodeTypeBitmap(msg.subarray(pos, rdataEnd)),
       };
       break;
     }
     case QTYPE_NSEC3PARAM: {
       if (rdlength < 5) throw new Error('DNS: truncated NSEC3PARAM record data');
-      const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
-      const hashAlgorithm = rdata.readU8();
-      const flags = rdata.readU8();
-      const iterations = rdata.readU16BEField('NSEC3PARAM iterations');
-      const saltLength = rdata.readU8();
-      if (rdata.remainingBytes !== saltLength)
+      const hashAlgorithm = msg[rdataStart]!;
+      const flags = msg[rdataStart + 1]!;
+      const iterations = view.getUint16(rdataStart + 2, false);
+      const saltLength = msg[rdataStart + 4]!;
+      if (rdataStart + 5 + saltLength !== rdataEnd) {
         throw new Error('DNS: invalid NSEC3PARAM salt length');
-      data = { hashAlgorithm, flags, iterations, salt: rdata.eatBytes(saltLength) };
+      }
+      data = {
+        hashAlgorithm,
+        flags,
+        iterations,
+        salt: msg.slice(rdataStart + 5, rdataEnd),
+      };
       break;
     }
     case QTYPE_OPT:
       data = rawData;
       break;
     default:
-      data = msg.slice(rdataStart, rdataEnd);
+      data = rawData;
       break;
   }
   return {
     record: { name, type, classCode, cacheFlush, ttl, rawData, data },
+    rawClass,
     nextOffset: rdataEnd,
   };
 }
 
 export function _parseResponse(msg: Uint8Array): DnsResponse {
-  if (msg.length < 12) throw new Error('DNS: response too short');
-  const scanner = new Scanner(msg, { format: 'dns' });
-  const id = scanner.readU16BEField('id');
-  const flags = scanner.readU16BEField('flags');
-  const qdcount = scanner.readU16BEField('question count');
-  const ancount = scanner.readU16BEField('answer count');
-  const nscount = scanner.readU16BEField('authority count');
-  const arcount = scanner.readU16BEField('additional count');
+  if (msg.byteLength < 12) throw new Error('DNS: response too short');
+  const view = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+  const id = view.getUint16(0, false);
+  const flags = view.getUint16(2, false);
+  const qdcount = view.getUint16(4, false);
+  const ancount = view.getUint16(6, false);
+  const nscount = view.getUint16(8, false);
+  const arcount = view.getUint16(10, false);
   const rcode = flags & 15;
   const truncated = Boolean((flags >> 9) & 1);
+  let pos = 12;
   for (let i = 0; i < qdcount; i++) {
-    const { nextOffset } = _decodeName(msg, scanner.offset);
-    scanner.jump(nextOffset);
-    if (scanner.remainingBytes < 4) throw new Error('DNS: truncated question');
-    scanner.eatBytes(4);
+    const { nextOffset } = _decodeName(msg, pos);
+    pos = nextOffset;
+    if (pos + 4 > msg.byteLength) throw new Error('DNS: truncated question');
+    pos += 4;
   }
   const answers: DnsResourceRecord[] = [];
   const authorities: DnsResourceRecord[] = [];
   const additionals: DnsResourceRecord[] = [];
   let edns: DnsResponse['edns'];
-  function readRRs(out: DnsResourceRecord[], count: number) {
-    for (let i = 0; i < count; i++) {
-      const { record, nextOffset } = parseResourceRecord(msg, scanner.offset);
-      scanner.jump(nextOffset);
-      out.push(record);
-    }
+  for (let i = 0; i < ancount; i++) {
+    const { record, nextOffset } = parseResourceRecord(msg, view, pos);
+    pos = nextOffset;
+    answers.push(record);
   }
-  readRRs(answers, ancount);
-  readRRs(authorities, nscount);
+  for (let i = 0; i < nscount; i++) {
+    const { record, nextOffset } = parseResourceRecord(msg, view, pos);
+    pos = nextOffset;
+    authorities.push(record);
+  }
   for (let i = 0; i < arcount; i++) {
-    const rrOffset = scanner.offset;
-    const { record, nextOffset } = parseResourceRecord(msg, scanner.offset);
-    scanner.jump(nextOffset);
+    const { record, rawClass, nextOffset } = parseResourceRecord(msg, view, pos);
+    pos = nextOffset;
     if (record.type === QTYPE_OPT) {
-      const { nextOffset: afterName } = _decodeName(msg, rrOffset);
-      const optScanner = new Scanner(msg, { format: 'dns' });
-      optScanner.jump(afterName + 2);
-      const udpPayloadSize = optScanner.readU16BEField('OPT UDP payload size');
-      const ttl = optScanner.readU32BEField('OPT ttl');
-      const flags = ttl & 65535;
+      const optFlags = record.ttl & 65535;
       edns = {
-        udpPayloadSize,
-        dnssecOk: (flags & 32768) !== 0,
-        extendedRcode: (ttl >>> 24) & 255,
-        version: (ttl >>> 16) & 255,
-        flags,
+        udpPayloadSize: rawClass,
+        dnssecOk: (optFlags & 32768) !== 0,
+        extendedRcode: (record.ttl >>> 24) & 255,
+        version: (record.ttl >>> 16) & 255,
+        flags: optFlags,
       };
       continue;
     }

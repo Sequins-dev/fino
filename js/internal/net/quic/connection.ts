@@ -6,6 +6,7 @@
 
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
 import { Channel } from '../../stream.ts';
+import { RingQueue } from 'internal:collections/ring-queue';
 import { timeoutError } from 'internal:abort';
 import {
   lib as fileLib,
@@ -315,7 +316,22 @@ export class QuicConnection extends EventTarget {
   #pendingWrites: PendingWrite[] = [];
   #pendingDatagrams: PendingDatagram[] = [];
   #writeVecBuf = new ArrayBuffer(NGTCP2_VEC_SIZE);
+  #writeVecView = new DataView(this.#writeVecBuf);
+  #writeVecPtr = Pointer.of(this.#writeVecBuf) as ArrayBuffer;
   #writeDataLenBuf = new ArrayBuffer(8);
+  #writeDataLenView = new DataView(this.#writeDataLenBuf);
+  #writeDataLenPtr = Pointer.of(this.#writeDataLenBuf) as ArrayBuffer;
+  #pktInfoBuf = makePacketInfo();
+  #pktInfoU8 = new Uint8Array(this.#pktInfoBuf);
+  #pktInfoPtr = Pointer.of(this.#pktInfoBuf) as ArrayBuffer;
+  #lastRetainedPath: NativePath | null = null;
+  #lastPathLocalFamily = '';
+  #lastPathLocalIp = '';
+  #lastPathLocalPort = -1;
+  #lastPathRemoteFamily = '';
+  #lastPathRemoteIp = '';
+  #lastPathRemotePort = -1;
+  #lastPathFd = -1;
   #writePacketScratch: Uint8Array[] = [];
   #writePacketScratchSize = 0;
   #localStreamCreditWaiters = {
@@ -323,7 +339,7 @@ export class QuicConnection extends EventTarget {
     unidirectional: [] as LocalStreamCreditWaiter[],
   };
   #nextStreamOffsets = new Map<number, number>();
-  #outstandingStreamData: OutstandingStreamData[] = [];
+  #outstandingStreamData = new Map<number, RingQueue<OutstandingStreamData>>();
   #closedStreams = new Map<number, QuicStream>();
   #creditedRemoteStreamCloses = new Set<number>();
   #state: QuicConnectionState = 'connecting';
@@ -492,12 +508,32 @@ export class QuicConnection extends EventTarget {
     remoteAddress: QuicAddress,
     fd: number = this.#fd,
   ): NativePath {
+    if (
+      this.#lastRetainedPath !== null &&
+      this.#lastPathFd === fd &&
+      this.#lastPathLocalPort === localAddress.port &&
+      this.#lastPathRemotePort === remoteAddress.port &&
+      this.#lastPathLocalFamily === localAddress.family &&
+      this.#lastPathRemoteFamily === remoteAddress.family &&
+      this.#lastPathLocalIp === localAddress.ip &&
+      this.#lastPathRemoteIp === remoteAddress.ip
+    ) {
+      return this.#lastRetainedPath;
+    }
     const key = `${addressKey(localAddress)}>${addressKey(remoteAddress)}@${fd}`;
     let path = this.#pathCache.get(key);
     if (path === undefined) {
       path = makePath(localAddress, remoteAddress, fd);
       this.#pathCache.set(key, path);
     }
+    this.#lastRetainedPath = path;
+    this.#lastPathFd = fd;
+    this.#lastPathLocalFamily = localAddress.family;
+    this.#lastPathLocalIp = localAddress.ip;
+    this.#lastPathLocalPort = localAddress.port;
+    this.#lastPathRemoteFamily = remoteAddress.family;
+    this.#lastPathRemoteIp = remoteAddress.ip;
+    this.#lastPathRemotePort = remoteAddress.port;
     return path;
   }
   #retainPathFromMetadata(
@@ -507,6 +543,18 @@ export class QuicConnection extends EventTarget {
     metadata: QuicDatagramPathMetadata | undefined,
   ): NativePath {
     if (metadata === undefined) return this.#retainPath(localAddress, remoteAddress, fd);
+    if (
+      this.#lastRetainedPath !== null &&
+      this.#lastPathFd === fd &&
+      this.#lastPathLocalPort === localAddress.port &&
+      this.#lastPathRemotePort === remoteAddress.port &&
+      this.#lastPathLocalFamily === localAddress.family &&
+      this.#lastPathRemoteFamily === remoteAddress.family &&
+      this.#lastPathLocalIp === localAddress.ip &&
+      this.#lastPathRemoteIp === remoteAddress.ip
+    ) {
+      return this.#lastRetainedPath;
+    }
     const key = `${addressKey(localAddress)}>${addressKey(remoteAddress)}@${fd}`;
     let path = this.#pathCache.get(key);
     if (path === undefined) {
@@ -520,6 +568,14 @@ export class QuicConnection extends EventTarget {
         ) ?? makePath(localAddress, remoteAddress, fd);
       this.#pathCache.set(key, path);
     }
+    this.#lastRetainedPath = path;
+    this.#lastPathFd = fd;
+    this.#lastPathLocalFamily = localAddress.family;
+    this.#lastPathLocalIp = localAddress.ip;
+    this.#lastPathLocalPort = localAddress.port;
+    this.#lastPathRemoteFamily = remoteAddress.family;
+    this.#lastPathRemoteIp = remoteAddress.ip;
+    this.#lastPathRemotePort = remoteAddress.port;
     return path;
   }
   #ptrOf(source: ArrayBuffer | ArrayBufferView, slot: number): Uint8Array {
@@ -773,8 +829,11 @@ export class QuicConnection extends EventTarget {
       pendingWriteBytes += Math.max(0, pending.data.byteLength - pending.offset);
     }
     let outstandingStreamBytes = 0;
-    for (const entry of this.#outstandingStreamData) {
-      outstandingStreamBytes += Math.max(0, entry.end - entry.start);
+    for (const queue of this.#outstandingStreamData.values()) {
+      for (let i = 0; i < queue.length; i++) {
+        const entry = queue.at(i)!;
+        outstandingStreamBytes += Math.max(0, entry.end - entry.start);
+      }
     }
     return {
       pendingWriteCount: this.#pendingWrites.length,
@@ -1329,7 +1388,7 @@ export class QuicConnection extends EventTarget {
     this.#discardPendingDatagrams();
     this.#nextStreamOffsets.clear();
     this.#peerStreamActivity.clear();
-    this.#outstandingStreamData.length = 0;
+    this.#outstandingStreamData.clear();
     this.#creditedRemoteStreamCloses.clear();
     this.#blockedSend = [];
     if (ptrAddress(this.#conn) !== 0n) {
@@ -2375,21 +2434,29 @@ export class QuicConnection extends EventTarget {
   async #runSocketLoop(transport: QuicDatagramTransport, localAddress: QuicAddress): Promise<void> {
     while (!this.#closed && this.#clientTransports.has(transport.id)) {
       try {
-        const batchCount = transport.recvBatchEach?.(
-          MAX_BATCH_READ_PACKETS_PER_TURN,
-          NGTCP2_MAX_UDP_PAYLOAD_SIZE,
-          (data, addr, ecn, path) => {
-            this.#endpoint[quicEndpointInternals.handleDatagram](
-              null,
-              transport,
-              localAddress,
-              data,
-              addr,
-              ecn,
-              path,
+        let batchCount: number | undefined;
+        if (transport.recvBatchEach !== undefined) {
+          this.#endpoint[quicEndpointInternals.beginReceiveBatch]();
+          try {
+            batchCount = transport.recvBatchEach(
+              MAX_BATCH_READ_PACKETS_PER_TURN,
+              NGTCP2_MAX_UDP_PAYLOAD_SIZE,
+              (data, addr, ecn, path) => {
+                this.#endpoint[quicEndpointInternals.handleDatagram](
+                  null,
+                  transport,
+                  localAddress,
+                  data,
+                  addr,
+                  ecn,
+                  path,
+                );
+              },
             );
-          },
-        );
+          } finally {
+            this.#endpoint[quicEndpointInternals.endReceiveBatch]();
+          }
+        }
         if (batchCount !== undefined) {
           if (batchCount >= MAX_BATCH_READ_PACKETS_PER_TURN) {
             await runtimeDelay(this.#runtime, 0);
@@ -2540,9 +2607,14 @@ export class QuicConnection extends EventTarget {
     ) {
       this.#syncActivePathFromNative();
     }
-    this.#scheduleTimer();
+    if (!this.#endpoint[quicEndpointInternals.deferTimer](this)) {
+      this.#scheduleTimer();
+    }
     this.#scheduleWriteDrain(remoteAddress);
     return rc;
+  }
+  [quicConnectionInternals.flushDeferredTimer](): void {
+    if (!this.#closed) this.#scheduleTimer();
   }
   [quicConnectionInternals.reserveStreamData](data: Uint8Array): void {
     this.#validateEarlyStreamData(data);
@@ -2609,6 +2681,45 @@ export class QuicConnection extends EventTarget {
     if (n <= 0) return null;
     return out.slice(0, n);
   }
+  #writeNoStreamData(
+    outPathPtr: Uint8Array,
+    pktInfoPtr: ArrayBuffer | null,
+    out: Uint8Array,
+    ts: bigint,
+  ): number {
+    return Number(
+      ngtcp2Sym!.ngtcp2_conn_writev_stream_versioned(
+        this.#conn,
+        outPathPtr,
+        NGTCP2_PKT_INFO_VERSION,
+        pktInfoPtr,
+        out,
+        out.byteLength,
+        null,
+        0,
+        -1n,
+        null,
+        0n,
+        ts,
+      ),
+    );
+  }
+  #isCoalescingRetry(code: number): boolean {
+    return (
+      code === NGTCP2_ERR_WRITE_MORE ||
+      code === NGTCP2_ERR_STREAM_DATA_BLOCKED ||
+      code === NGTCP2_ERR_STREAM_NOT_FOUND ||
+      code === NGTCP2_ERR_STREAM_SHUT_WR
+    );
+  }
+  #nextPendingWriteIndex(blockedStreamIds: Set<number> | null): number {
+    const pendingWrites = this.#pendingWrites;
+    for (let i = 0; i < pendingWrites.length; i++) {
+      const candidate = pendingWrites[i]!;
+      if (blockedStreamIds === null || !blockedStreamIds.has(candidate.streamId)) return i;
+    }
+    return -1;
+  }
   [quicConnectionInternals.driveWrites](remoteAddress: QuicAddress = this.remoteAddress): void {
     this.#writeDrainScheduled = false;
     if (this.#closed) return;
@@ -2635,49 +2746,27 @@ export class QuicConnection extends EventTarget {
       const packetBudget = this.#writePacketBudget(maxPayload);
       const packetBatch: PendingSendPacket[] = [];
       const outPath = this.#activeOutputPath(remoteAddress);
+      const outPathPtr = this.#ptrOf(outPath.path, _QUIC_PTR_PATH);
+      const ecnEnabled = this.#options.transport.ecn;
+      const pktInfo = ecnEnabled ? this.#pktInfoBuf : null;
+      const pktInfoU8 = ecnEnabled ? this.#pktInfoU8 : null;
+      const pktInfoPtr = ecnEnabled ? this.#pktInfoPtr : null;
+      const vecView = this.#writeVecView;
+      const vecPtr = this.#writeVecPtr;
+      const dataLenView = this.#writeDataLenView;
+      const dataLenPtr = this.#writeDataLenPtr;
       for (; packets < packetBudget; packets++) {
         let n = 0;
         const out = this.#writePacketBuffer(packets, writeBufferSize);
-        const pktInfo = this.#options.transport.ecn ? makePacketInfo() : null;
-        const pktInfoPtr = pktInfo === null ? null : this.#ptrOf(pktInfo, _QUIC_PTR_PKT_INFO);
-        const outPathPtr = this.#ptrOf(outPath.path, _QUIC_PTR_PATH);
-        const writeNoStreamData = (): number =>
-          Number(
-            ngtcp2Sym!.ngtcp2_conn_writev_stream_versioned(
-              this.#conn,
-              outPathPtr,
-              NGTCP2_PKT_INFO_VERSION,
-              pktInfoPtr,
-              out,
-              out.byteLength,
-              null,
-              0,
-              -1n,
-              null,
-              0n,
-              ts,
-            ),
-          );
-        const isCoalescingRetry = (code: number): boolean =>
-          code === NGTCP2_ERR_WRITE_MORE ||
-          code === NGTCP2_ERR_STREAM_DATA_BLOCKED ||
-          code === NGTCP2_ERR_STREAM_NOT_FOUND ||
-          code === NGTCP2_ERR_STREAM_SHUT_WR;
+        if (pktInfoU8 !== null) pktInfoU8.fill(0);
         if (this.#pendingWrites.length > 0) {
           let coalescing = false;
           let blockedStreamIds: Set<number> | null = null;
-          const nextPendingIndex = (): number => {
-            for (let i = 0; i < this.#pendingWrites.length; i++) {
-              const candidate = this.#pendingWrites[i];
-              if (blockedStreamIds === null || !blockedStreamIds.has(candidate.streamId)) return i;
-            }
-            return -1;
-          };
           for (;;) {
-            const pendingIndex = nextPendingIndex();
+            const pendingIndex = this.#nextPendingWriteIndex(blockedStreamIds);
             const pending = pendingIndex === -1 ? undefined : this.#pendingWrites[pendingIndex];
             if (pending === undefined) {
-              n = writeNoStreamData();
+              n = this.#writeNoStreamData(outPathPtr, pktInfoPtr, out, ts);
               if (n === NGTCP2_ERR_WRITE_MORE) {
                 coalescing = true;
                 continue;
@@ -2685,11 +2774,9 @@ export class QuicConnection extends EventTarget {
               break;
             }
             const remaining = pending.data.subarray(pending.offset);
-            const vec = this.#writeVecBuf;
-            writeAddress(vec, VEC_BASE, Pointer.addr(remaining) as bigint);
-            writeU64(vec, VEC_LEN, BigInt(remaining.byteLength));
-            const dataLen = this.#writeDataLenBuf;
-            writeI64(dataLen, 0, -1n);
+            vecView.setBigUint64(VEC_BASE, Pointer.addr(remaining) as bigint, true);
+            vecView.setBigUint64(VEC_LEN, BigInt(remaining.byteLength), true);
+            dataLenView.setBigInt64(0, -1n, true);
             const flags =
               (pending.fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0) | NGTCP2_WRITE_STREAM_FLAG_MORE;
             coalescing = true;
@@ -2701,22 +2788,27 @@ export class QuicConnection extends EventTarget {
                 pktInfoPtr,
                 out,
                 out.byteLength,
-                this.#ptrOf(dataLen, _QUIC_PTR_DATA_LEN),
+                dataLenPtr,
                 flags,
                 BigInt(pending.streamId),
-                this.#ptrOf(vec, _QUIC_PTR_VEC),
+                vecPtr,
                 1n,
                 ts,
               ),
             );
-            const consumed = Number(readI64(dataLen, 0));
+            const consumed = Number(dataLenView.getBigInt64(0, true));
             const packetAccepted = n > 0 || n === NGTCP2_ERR_WRITE_MORE;
             const acceptedStreamData = consumed > 0 && packetAccepted;
             if (acceptedStreamData) {
               const start = this.#nextStreamOffsets.get(pending.streamId) ?? 0;
               const end = start + consumed;
               this.#nextStreamOffsets.set(pending.streamId, end);
-              this.#outstandingStreamData.push({
+              let queue = this.#outstandingStreamData.get(pending.streamId);
+              if (queue === undefined) {
+                queue = new RingQueue<OutstandingStreamData>();
+                this.#outstandingStreamData.set(pending.streamId, queue);
+              }
+              queue.push({
                 streamId: pending.streamId,
                 start,
                 end,
@@ -2754,10 +2846,10 @@ export class QuicConnection extends EventTarget {
               stream?.[quicStreamInternals.blockedFromConnection]();
               blockedStreamIds ??= new Set<number>();
               blockedStreamIds.add(pending.streamId);
-              if (coalescing || nextPendingIndex() !== -1) continue;
+              if (coalescing || this.#nextPendingWriteIndex(blockedStreamIds) !== -1) continue;
               break;
             }
-            if (coalescing && isCoalescingRetry(n)) continue;
+            if (coalescing && this.#isCoalescingRetry(n)) continue;
             break;
           }
         } else if (this.#hasPendingDatagrams()) {
@@ -3448,48 +3540,83 @@ export class QuicConnection extends EventTarget {
     (this.#streams.get(streamId) ?? this.#closedStreams.get(streamId))?.[
       quicStreamInternals.recordAck
     ](offset, datalen);
-    const end = offset + datalen;
-    const outstanding: OutstandingStreamData[] = [];
-    for (const entry of this.#outstandingStreamData) {
-      if (entry.streamId !== streamId || end <= entry.start || offset >= entry.end) {
-        outstanding.push(entry);
-        continue;
-      }
-      if (offset > entry.start) {
-        outstanding.push({
-          streamId,
-          start: entry.start,
-          end: offset,
-          data: entry.data.subarray(0, offset - entry.start),
-        });
-      }
-      if (end < entry.end) {
-        outstanding.push({
-          streamId,
-          start: end,
-          end: entry.end,
-          data: entry.data.subarray(end - entry.start),
-        });
-      }
+    const queue = this.#outstandingStreamData.get(streamId);
+    if (queue === undefined) {
+      this.#closedStreams.delete(streamId);
+      return;
     }
-    this.#outstandingStreamData = outstanding;
-    if (!this.#outstandingStreamData.some((entry) => entry.streamId === streamId)) {
+    const end = offset + datalen;
+    // O(1) steady-state fast path: in-order ACKs retire segments from the front.
+    let needsScan = false;
+    while (!queue.isEmpty) {
+      const head = queue.peek()!;
+      if (end <= head.start) break;
+      if (offset <= head.start) {
+        if (end >= head.end) {
+          queue.shift();
+          continue;
+        }
+        // Prefix of head acknowledged
+        head.data = head.data.subarray(end - head.start);
+        head.start = end;
+        break;
+      }
+      // Out-of-order / SACK hole inside this stream: fall back to per-stream rebuild.
+      needsScan = true;
+      break;
+    }
+    if (needsScan) {
+      const next = new RingQueue<OutstandingStreamData>();
+      const count = queue.length;
+      for (let i = 0; i < count; i++) {
+        const entry = queue.at(i)!;
+        if (end <= entry.start || offset >= entry.end) {
+          next.push(entry);
+          continue;
+        }
+        if (offset > entry.start) {
+          next.push({
+            streamId,
+            start: entry.start,
+            end: offset,
+            data: entry.data.subarray(0, offset - entry.start),
+          });
+        }
+        if (end < entry.end) {
+          next.push({
+            streamId,
+            start: end,
+            end: entry.end,
+            data: entry.data.subarray(end - entry.start),
+          });
+        }
+      }
+      if (next.isEmpty) {
+        this.#outstandingStreamData.delete(streamId);
+        this.#closedStreams.delete(streamId);
+      } else {
+        this.#outstandingStreamData.set(streamId, next);
+      }
+      return;
+    }
+    if (queue.isEmpty) {
+      this.#outstandingStreamData.delete(streamId);
       this.#closedStreams.delete(streamId);
     }
   }
   #ackOutstandingStreamData(streamId: number): void {
     const stream = this.#streams.get(streamId) ?? this.#closedStreams.get(streamId);
     if (stream === undefined) return;
-    for (const entry of this.#outstandingStreamData) {
-      if (entry.streamId !== streamId) continue;
+    const queue = this.#outstandingStreamData.get(streamId);
+    if (queue === undefined) return;
+    for (let i = 0; i < queue.length; i++) {
+      const entry = queue.at(i)!;
       stream[quicStreamInternals.recordAck](entry.start, entry.end - entry.start);
     }
   }
   #releaseStreamData(streamId: number): void {
     this.#nextStreamOffsets.delete(streamId);
-    this.#outstandingStreamData = this.#outstandingStreamData.filter(
-      (entry) => entry.streamId !== streamId,
-    );
+    this.#outstandingStreamData.delete(streamId);
     this.#closedStreams.delete(streamId);
     this.#dropPendingWrites(streamId);
   }

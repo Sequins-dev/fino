@@ -11,7 +11,13 @@ import {
   ecdsaCoordSize,
   EvpKey,
 } from 'internal:openssl/crypto';
-import { isTlsAvailable, SSL_VERIFY_PEER, SslContext, SslHandle } from 'internal:openssl/ssl';
+import {
+  isTlsAvailable,
+  SSL_VERIFY_PEER,
+  SslClientContextCache,
+  SslContext,
+  SslHandle,
+} from 'internal:openssl/ssl';
 
 const skipCrypto = !cryptoAvailable && 'OpenSSL libcrypto not available';
 const skipTls = !isTlsAvailable() && 'OpenSSL libssl not available';
@@ -268,4 +274,42 @@ describe('SslContext and SslHandle owning handles', () => {
       t.throws(() => ssl.setHostname('example.com:443'), /set1_ip_asc/i, 'host:port rejected');
     },
   );
+
+  it('SslClientContextCache promotes LRU hits, evicts oldest with destroy, and clears all entries', (t) => {
+    const freed: string[] = [];
+    let creates = 0;
+    const cache = new SslClientContextCache<string>(2, (ctx) => freed.push(ctx));
+
+    t.equal(cache.get('k1'), undefined);
+    t.equal(
+      cache.getOrCreate('k1', () => `ctx-${++creates}`),
+      'ctx-1',
+    );
+    t.equal(
+      cache.getOrCreate('k2', () => `ctx-${++creates}`),
+      'ctx-2',
+    );
+    t.equal(cache.size, 2);
+
+    // Touch k1 via getOrCreate hit (must not invoke create) so k2 becomes LRU.
+    t.equal(
+      cache.getOrCreate('k1', () => {
+        throw new Error('should hit cache');
+      }),
+      'ctx-1',
+    );
+    t.equal(
+      cache.getOrCreate('k3', () => `ctx-${++creates}`),
+      'ctx-3',
+    );
+    t.equal(cache.size, 2);
+    t.deepEqual(freed, ['ctx-2'], 'evicted LRU entry ctx-2 and called destroy');
+    t.equal(cache.get('k2'), undefined);
+    t.equal(cache.get('k1'), 'ctx-1');
+    t.equal(cache.get('k3'), 'ctx-3');
+
+    cache.clear();
+    t.equal(cache.size, 0);
+    t.deepEqual(freed, ['ctx-2', 'ctx-1', 'ctx-3']);
+  });
 });

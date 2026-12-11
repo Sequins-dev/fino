@@ -85,9 +85,11 @@ function parseTarOctal(
   length: number,
   field = 'numeric field',
 ): number {
-  let value = '';
+  let value = 0;
+  let hasDigit = false;
   let sawTerminator = false;
-  for (let i = offset; i < offset + length; i++) {
+  const end = offset + length;
+  for (let i = offset; i < end; i++) {
     const byte = bytes[i]!;
     if (byte === 0 || byte === 32) {
       sawTerminator = true;
@@ -99,20 +101,28 @@ function parseTarOctal(
     if (byte < 48 || byte > 55) {
       throw new Error(`Invalid tar archive: ${field} contains non-octal data`);
     }
-    value += String.fromCharCode(byte);
+    hasDigit = true;
+    value = value * 8 + (byte - 48);
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`Invalid tar archive: ${field} contains an invalid octal value`);
+    }
   }
-  if (value === '') return 0;
-  const parsed = parseInt(value, 8);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new Error(`Invalid tar archive: ${field} contains an invalid octal value`);
-  }
-  return parsed;
+  return hasDigit ? value : 0;
 }
 
 /** Whether the 512-byte block starting at `offset` is all zero bytes (EOF marker). */
 export function isZeroBlock(bytes: Uint8Array, offset: number): boolean {
-  for (let i = offset; i < offset + 512; i++) {
-    if (bytes[i] !== 0) return false;
+  const byteOffset = bytes.byteOffset + offset;
+  if ((byteOffset & 3) === 0 && offset + 512 <= bytes.byteLength) {
+    const u32 = new Uint32Array(bytes.buffer, byteOffset, 128);
+    for (let i = 0; i < 128; i += 4) {
+      if ((u32[i]! | u32[i + 1]! | u32[i + 2]! | u32[i + 3]!) !== 0) return false;
+    }
+    return true;
+  }
+  const end = offset + 512;
+  for (let i = offset; i < end; i += 4) {
+    if ((bytes[i]! | bytes[i + 1]! | bytes[i + 2]! | bytes[i + 3]!) !== 0) return false;
   }
   return true;
 }
@@ -374,7 +384,7 @@ export class TarCodec {
       if (dataEnd > bytes.byteLength) {
         throw new Error(`Invalid tar archive: truncated data for '${header.name}'`);
       }
-      const payload = bytes.slice(dataStart, dataEnd);
+      const payload = bytes.subarray(dataStart, dataEnd);
       entries.push({
         name: header.name,
         kind: header.kind,

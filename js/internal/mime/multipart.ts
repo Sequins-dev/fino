@@ -20,7 +20,7 @@
  */
 import { concatBytes, encodeBase64Url, encodeHex } from 'fino:bytes';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
-import { randBytes } from '../openssl.ts';
+import { pooledRandomBytes } from 'internal:security/random-pool';
 
 const CR = 13;
 const LF = 10;
@@ -50,9 +50,7 @@ export function createMultipartBoundary(options: MultipartBoundaryOptions = {}):
   const prefix = options.prefix ?? '----fino-multipart-';
   const byteLength = options.byteLength ?? 18;
   const encoding = options.encoding ?? 'base64url';
-  const buf = new ArrayBuffer(byteLength);
-  randBytes(buf, byteLength);
-  const bytes = new Uint8Array(buf);
+  const bytes = pooledRandomBytes(byteLength);
   const token = encoding === 'hex' ? encodeHex(bytes) : encodeBase64Url(bytes);
   return prefix + token;
 }
@@ -267,17 +265,48 @@ function startsWithBytes(bytes: Uint8Array, needle: Uint8Array, offset: number):
 }
 
 function indexOfBytes(bytes: Uint8Array, needle: Uint8Array, from = 0): number {
-  if (needle.byteLength === 0) return from <= bytes.byteLength ? from : -1;
-  for (let i = Math.max(0, from); i + needle.byteLength <= bytes.byteLength; i++) {
-    if (startsWithBytes(bytes, needle, i)) return i;
+  const needleLen = needle.byteLength;
+  const hayLen = bytes.byteLength;
+  if (needleLen === 0) return from <= hayLen ? Math.max(0, from) : -1;
+  const maxStart = hayLen - needleLen;
+  if (from > maxStart) return -1;
+  const first = needle[0]!;
+  let pos = Math.max(0, from);
+  while (pos <= maxStart) {
+    const hit = bytes.indexOf(first, pos);
+    if (hit < 0 || hit > maxStart) return -1;
+    let matched = true;
+    for (let j = 1; j < needleLen; j++) {
+      if (bytes[hit + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return hit;
+    pos = hit + 1;
   }
   return -1;
 }
 
 function lastIndexOfBytes(bytes: Uint8Array, needle: Uint8Array): number {
-  if (needle.byteLength === 0) return bytes.byteLength;
-  for (let i = bytes.byteLength - needle.byteLength; i >= 0; i--) {
-    if (startsWithBytes(bytes, needle, i)) return i;
+  const needleLen = needle.byteLength;
+  const hayLen = bytes.byteLength;
+  if (needleLen === 0) return hayLen;
+  let pos = hayLen - needleLen;
+  if (pos < 0) return -1;
+  const first = needle[0]!;
+  while (pos >= 0) {
+    const hit = bytes.lastIndexOf(first, pos);
+    if (hit < 0) return -1;
+    let matched = true;
+    for (let j = 1; j < needleLen; j++) {
+      if (bytes[hit + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return hit;
+    pos = hit - 1;
   }
   return -1;
 }

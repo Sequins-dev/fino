@@ -104,4 +104,34 @@ describe('internal:net/http/ws-codec', () => {
     const rest = await reader.readExactly(trailingFrame.byteLength);
     t.deepEqual([...rest!], [...trailingFrame]);
   });
+
+  it('32-bit word maskInPlace matches byte-wise XOR across all alignments and lengths', (t) => {
+    const mask = new Uint8Array([0x37, 0xfa, 0x21, 0x3d]);
+    const lengths = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4099];
+    for (const align of [0, 1, 2, 3]) {
+      for (const len of lengths) {
+        const backing = new Uint8Array(align + len + 4).fill(0xaa);
+        const view = backing.subarray(align, align + len);
+        const expected = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          const b = (i * 31 + align * 7 + 13) & 0xff;
+          view[i] = b;
+          expected[i] = b ^ mask[i & 3]!;
+        }
+        maskInPlace(view, mask);
+        t.deepEqual(view, expected, `align=${align} len=${len} matches reference XOR`);
+        for (let i = 0; i < align; i++) {
+          t.equal(backing[i], 0xaa, `prefix guard byte untouched align=${align} len=${len}`);
+        }
+        for (let i = align + len; i < backing.byteLength; i++) {
+          t.equal(backing[i], 0xaa, `suffix guard byte untouched align=${align} len=${len}`);
+        }
+        // Masking twice restores original bytes.
+        maskInPlace(view, mask);
+        for (let i = 0; i < len; i++) {
+          t.equal(view[i], (i * 31 + align * 7 + 13) & 0xff);
+        }
+      }
+    }
+  });
 });

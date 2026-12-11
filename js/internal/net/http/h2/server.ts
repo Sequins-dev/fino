@@ -87,7 +87,13 @@ import {
 } from '../drain.ts';
 import { AbortController } from '../../../../globals/abort.ts';
 import type { AbortSignal } from '../../../../globals/abort.ts';
-import { Request, Response, Headers, isResponse } from '../../../../net/http/index.ts';
+import {
+  Request,
+  Response,
+  Headers,
+  buildWireRequest,
+  isResponse,
+} from '../../../../net/http/index.ts';
 import { Scanner } from '../../../../parsing/scanner.ts';
 import { HttpBodyQueue, HttpStreamError } from '../stream.ts';
 import {
@@ -117,6 +123,23 @@ import type { H2StreamCallbacks } from './session.ts';
 // ---------------------------------------------------------------------------
 // Per-stream state
 // ---------------------------------------------------------------------------
+const PSEUDO_METHOD = 1;
+const PSEUDO_PATH = 2;
+const PSEUDO_SCHEME = 4;
+const PSEUDO_AUTHORITY = 8;
+
+function _trustedH2Path(path: string): string | undefined {
+  if (!path.startsWith('/')) return undefined;
+  const q = path.indexOf('?');
+  const pathname = q < 0 ? path : path.slice(0, q);
+  for (let i = 0; i < pathname.length; i++) {
+    const c = pathname.charCodeAt(i);
+    if (c <= 32 || c >= 127 || c === 92 || c === 35) return undefined;
+    if (c === 46 && i > 0 && pathname.charCodeAt(i - 1) === 47) return undefined;
+  }
+  return pathname;
+}
+
 interface H2ServerStream {
   streamId: number;
   method: string;
@@ -124,9 +147,9 @@ interface H2ServerStream {
   scheme: string;
   authority: string;
   headers: Headers;
-  trailerHeaders: Headers;
+  trailerHeaders: Headers | null;
   inTrailers: boolean;
-  body: HttpBodyQueue;
+  body: HttpBodyQueue | null;
   bodyDone: boolean;
   expectedContentLength: number | null;
   dispatched: boolean;
@@ -138,7 +161,7 @@ interface H2ServerStream {
   scope?: RequestScope;
   triggerDispatch: (() => void) | null;
   // Header validation state (RFC 7540 Section 8.1.2). Non-null = error code to RST with.
-  seenPseudos: Set<string>;
+  seenPseudos: number;
   seenRegularHeader: boolean;
   headerError: number | null;
 }
@@ -337,7 +360,7 @@ function _buildRawRstStream(streamId: number, errorCode: number): Uint8Array {
 const _MAX_CLOSED_STREAMS = 1024;
 /** @internal Raw HTTP/2 frame validator used by `H2ServerDriver`. */
 export class H2ServerFrameValidator {
-  #buffer = new Uint8Array(0);
+  #buffer: Uint8Array = new Uint8Array(0);
   #expectPreface: boolean;
   #optionalPreface: boolean;
   #lastClientStreamId = 0;
@@ -424,10 +447,14 @@ export class H2ServerFrameValidator {
     return refused;
   }
   push(chunk: Uint8Array): H2RawValidationResult {
-    const combined = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
-    combined.set(this.#buffer, 0);
-    combined.set(chunk, this.#buffer.byteLength);
-    this.#buffer = combined;
+    if (this.#buffer.byteLength === 0) {
+      this.#buffer = chunk;
+    } else {
+      const combined = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
+      combined.set(this.#buffer, 0);
+      combined.set(chunk, this.#buffer.byteLength);
+      this.#buffer = combined;
+    }
     const feedParts: Uint8Array[] = [];
     const actions: H2RawAction[] = [];
     let pos = 0;
@@ -545,9 +572,9 @@ export class H2ServerFrameValidator {
         feedParts.push(frameBytes);
       }
     }
-    this.#buffer = this.#buffer.subarray(pos);
+    this.#buffer = pos === this.#buffer.byteLength ? new Uint8Array(0) : this.#buffer.subarray(pos);
     return {
-      feed: _concatBytes(feedParts),
+      feed: feedParts.length === 1 ? feedParts[0]! : _concatBytes(feedParts),
       actions,
     };
   }
@@ -943,9 +970,15 @@ function _makeCtx(
       void accepted.catch(reject);
     });
   }
+  function ensureBody(stream: H2ServerStream): HttpBodyQueue {
+    if (stream.body === null) {
+      stream.body = new HttpBodyQueue();
+    }
+    return stream.body;
+  }
   function resetMalformedBody(stream: H2ServerStream, message: string): void {
     stream.cancelled = true;
-    stream.body.error(
+    stream.body?.error(
       new HttpStreamError('protocol', message, {
         streamId: stream.streamId,
         protocolCode: NGHTTP2_PROTOCOL_ERROR,
@@ -961,17 +994,30 @@ function _makeCtx(
     void drainWrite();
   }
   async function dispatchStream(stream: H2ServerStream): Promise<void> {
-    const { streamId } = stream;
     // Client cancelled the stream (RST_STREAM received) while we were waiting.
     if (stream.cancelled) return;
     const url = `${stream.scheme}://${stream.authority}${stream.path}`;
     const reqBody =
-      stream.method === 'GET' || stream.method === 'HEAD' ? null : (stream.body as any);
-    const req = new Request(url, {
+      stream.method === 'GET' || stream.method === 'HEAD' || stream.body === null
+        ? null
+        : (stream.body as unknown as AsyncIterable<Uint8Array>);
+    let inTrailers: Promise<Headers> | null = null;
+    if (stream.body !== null) {
+      inTrailers = stream.body.closed.then(
+        () => stream.trailerHeaders ?? new Headers(),
+        () => stream.trailerHeaders ?? new Headers(),
+      );
+      inTrailers.catch(() => {});
+    }
+    const trustedPath = _trustedH2Path(stream.path);
+    const req = buildWireRequest({
+      version: 'HTTP/2',
       method: stream.method,
+      url,
+      ...(trustedPath !== undefined ? { path: trustedPath } : {}),
       headers: stream.headers,
-      body: reqBody as any,
-      trailers: stream.trailerHeaders,
+      body: reqBody,
+      inTrailers,
     });
     const scope = beginRequest(drain, req, 'h2');
     stream.scope = scope;
@@ -1008,16 +1054,18 @@ function _makeCtx(
       res = new Response('Internal Server Error', { status: 500 });
     }
     if (stream.cancelled) return;
-    try {
-      await stream.body.closed;
-    } catch {
-      if (!stream.cancelled) {
-        try {
-          session.submitRstStream(streamId, NGHTTP2_INTERNAL_ERROR);
-        } catch {}
-        await drainWrite();
+    if (stream.body !== null) {
+      try {
+        await stream.body.closed;
+      } catch {
+        if (!stream.cancelled) {
+          try {
+            session.submitRstStream(streamId, NGHTTP2_INTERNAL_ERROR);
+          } catch {}
+          await drainWrite();
+        }
+        return;
       }
-      return;
     }
     // Build and submit the response. If the stream was RST_STREAMed while the
     // handler was running, submitResponse will throw - catch and discard.
@@ -1119,15 +1167,15 @@ function _makeCtx(
         scheme: 'https',
         authority: 'localhost',
         headers: new Headers(),
-        trailerHeaders: new Headers(),
+        trailerHeaders: null,
         inTrailers: false,
-        body: new HttpBodyQueue(),
+        body: null,
         bodyDone: false,
         expectedContentLength: null,
         dispatched: false,
         cancelled: false,
         triggerDispatch: null,
-        seenPseudos: new Set(),
+        seenPseudos: 0,
         seenRegularHeader: false,
         headerError: initialError,
       });
@@ -1141,39 +1189,58 @@ function _makeCtx(
           s.headerError = NGHTTP2_PROTOCOL_ERROR;
           return;
         }
+        if (s.trailerHeaders === null) s.trailerHeaders = new Headers();
         s.trailerHeaders.append(name, value);
         return;
       }
-      if (name.startsWith(':')) {
+      if (name.charCodeAt(0) === 58) {
         // Pseudo-header after a regular header field (RFC 7540 Section 8.1.2.1).
         if (s.seenRegularHeader) {
           s.headerError = NGHTTP2_PROTOCOL_ERROR;
           return;
         }
-        // Only the four request pseudo-headers are valid (RFC 7540 Section 8.1.2.3).
-        if (name !== ':method' && name !== ':path' && name !== ':scheme' && name !== ':authority') {
-          s.headerError = NGHTTP2_PROTOCOL_ERROR;
-          return;
-        }
-        // Duplicate pseudo-header (RFC 7540 Section 8.1.2.3).
-        if (s.seenPseudos.has(name)) {
-          s.headerError = NGHTTP2_PROTOCOL_ERROR;
-          return;
-        }
-        s.seenPseudos.add(name);
+        let bit: number;
         switch (name) {
           case ':method':
+            bit = PSEUDO_METHOD;
+            if ((s.seenPseudos & bit) !== 0) {
+              s.headerError = NGHTTP2_PROTOCOL_ERROR;
+              return;
+            }
+            s.seenPseudos |= bit;
             s.method = value;
-            break;
+            return;
           case ':path':
+            bit = PSEUDO_PATH;
+            if ((s.seenPseudos & bit) !== 0) {
+              s.headerError = NGHTTP2_PROTOCOL_ERROR;
+              return;
+            }
+            s.seenPseudos |= bit;
             s.path = value;
-            break;
+            return;
           case ':scheme':
+            bit = PSEUDO_SCHEME;
+            if ((s.seenPseudos & bit) !== 0) {
+              s.headerError = NGHTTP2_PROTOCOL_ERROR;
+              return;
+            }
+            s.seenPseudos |= bit;
             s.scheme = value;
-            break;
+            return;
           case ':authority':
+            bit = PSEUDO_AUTHORITY;
+            if ((s.seenPseudos & bit) !== 0) {
+              s.headerError = NGHTTP2_PROTOCOL_ERROR;
+              return;
+            }
+            s.seenPseudos |= bit;
             s.authority = value;
-            break;
+            return;
+          default:
+            // Only the four request pseudo-headers are valid (RFC 7540 Section 8.1.2.3).
+            s.headerError = NGHTTP2_PROTOCOL_ERROR;
+            return;
         }
       } else {
         s.seenRegularHeader = true;
@@ -1188,7 +1255,7 @@ function _makeCtx(
           s.headerError = NGHTTP2_PROTOCOL_ERROR;
           return;
         }
-        s.headers.append(name, value);
+        s.headers._appendTrusted(name, value);
       }
     },
     onFrameRecv(streamId: number, frameType: number, frameFlags: number): void {
@@ -1208,7 +1275,7 @@ function _makeCtx(
               session.submitRstStream(streamId, s.headerError);
             } catch {}
             s.cancelled = true;
-            s.body.error(
+            s.body?.error(
               new HttpStreamError('protocol', `H2 stream ${streamId} received invalid trailers`, {
                 streamId,
                 protocolCode: s.headerError,
@@ -1224,7 +1291,7 @@ function _makeCtx(
           // Trailers with END_STREAM unblock the body wait.
           if (endStream) {
             s.bodyDone = true;
-            s.body.close();
+            s.body?.close();
             if (s.triggerDispatch) {
               s.triggerDispatch();
               s.triggerDispatch = null;
@@ -1235,15 +1302,12 @@ function _makeCtx(
         // Validate required pseudo-headers once END_HEADERS is received.
         if (s.headerError === null) {
           if (s.method === 'CONNECT') {
-            if (!s.authority || s.seenPseudos.has(':path') || s.seenPseudos.has(':scheme')) {
+            if (!s.authority || (s.seenPseudos & (PSEUDO_PATH | PSEUDO_SCHEME)) !== 0) {
               s.headerError = NGHTTP2_PROTOCOL_ERROR;
             }
           } else {
-            if (
-              !s.seenPseudos.has(':method') ||
-              !s.seenPseudos.has(':path') ||
-              !s.seenPseudos.has(':scheme')
-            ) {
+            const required = PSEUDO_METHOD | PSEUDO_PATH | PSEUDO_SCHEME;
+            if ((s.seenPseudos & required) !== required) {
               s.headerError = NGHTTP2_PROTOCOL_ERROR;
             } else if (s.path === '') {
               s.headerError = NGHTTP2_PROTOCOL_ERROR;
@@ -1267,32 +1331,33 @@ function _makeCtx(
           }
         }
         if (endStream) {
-          if (
-            s.expectedContentLength !== null &&
-            s.body.receivedBytes !== s.expectedContentLength
-          ) {
+          const received = s.body !== null ? s.body.receivedBytes : 0;
+          if (s.expectedContentLength !== null && received !== s.expectedContentLength) {
             s.bodyDone = true;
             resetMalformedBody(s, `H2 stream ${streamId} content-length did not match DATA length`);
             return;
           }
           s.bodyDone = true;
-          s.body.close();
+          s.body?.close();
           if (s.triggerDispatch) {
             s.triggerDispatch();
             s.triggerDispatch = null;
           } else startDispatch(s);
         } else {
+          // Request may carry DATA frames or trailers — allocate body queue now.
+          ensureBody(s);
           startDispatch(s);
         }
       }
       if (frameType === NGHTTP2_FRAME_TYPE_DATA && endStream) {
-        if (s.expectedContentLength !== null && s.body.receivedBytes !== s.expectedContentLength) {
+        const received = s.body !== null ? s.body.receivedBytes : 0;
+        if (s.expectedContentLength !== null && received !== s.expectedContentLength) {
           s.bodyDone = true;
           resetMalformedBody(s, `H2 stream ${streamId} content-length did not match DATA length`);
           return;
         }
         s.bodyDone = true;
-        s.body.close();
+        s.body?.close();
         if (s.triggerDispatch) {
           s.triggerDispatch();
           s.triggerDispatch = null;
@@ -1302,10 +1367,11 @@ function _makeCtx(
     onDataChunk(streamId: number, data: Uint8Array): void {
       const s = streams.get(streamId);
       if (!s || s.bodyDone) return;
+      const body = ensureBody(s);
       if (s.expectedContentLength !== null) {
-        const remaining = s.expectedContentLength - s.body.receivedBytes;
+        const remaining = s.expectedContentLength - body.receivedBytes;
         if (data.byteLength > remaining) {
-          if (remaining > 0 && !s.body.push(data.subarray(0, remaining))) {
+          if (remaining > 0 && !body.push(data.subarray(0, remaining))) {
             s.cancelled = true;
             try {
               session.submitRstStream(streamId, NGHTTP2_INTERNAL_ERROR);
@@ -1318,7 +1384,7 @@ function _makeCtx(
           return;
         }
       }
-      if (!s.body.push(data)) {
+      if (!body.push(data)) {
         s.cancelled = true;
         try {
           session.submitRstStream(streamId, NGHTTP2_INTERNAL_ERROR);
@@ -1331,7 +1397,7 @@ function _makeCtx(
       if (s) {
         if (_errorCode === 0) {
           s.bodyDone = true;
-          s.body.close();
+          s.body?.close();
           if (s.triggerDispatch !== null) {
             s.triggerDispatch();
             s.triggerDispatch = null;
@@ -1345,7 +1411,7 @@ function _makeCtx(
         // time - e.g. RST_STREAM arriving before the async handler runs).
         s.cancelled = true;
         s.scope?.abort(clientGone('h2', `RST_STREAM ${_errorCode}`));
-        s.body.error(
+        s.body?.error(
           new HttpStreamError(
             'cancelled',
             `H2 stream ${streamId} closed with error ${_errorCode}`,
@@ -1372,7 +1438,7 @@ function _makeCtx(
     for (const [, s] of streams) {
       s.cancelled = true;
       s.scope?.abort(clientGone('h2', 'connection closed'));
-      s.body.error(
+      s.body?.error(
         new HttpStreamError(
           'transport',
           `H2 stream ${s.streamId} drained before request body completed`,
@@ -1391,7 +1457,7 @@ function _makeCtx(
     if (!s) return;
     s.cancelled = true;
     s.scope?.abort(clientGone('h2', 'stream reset'));
-    s.body.error(
+    s.body?.error(
       new HttpStreamError('cancelled', `H2 stream ${streamId} cancelled locally`, { streamId }),
     );
     if (s.triggerDispatch !== null) {
@@ -1538,11 +1604,18 @@ async function _recvLoop(
     }
     return true;
   }
+  const onForceAbort = () => {
+    if (!stop.signal.aborted) stop.abort(signal?.reason);
+  };
+  if (signal !== undefined) {
+    if (signal.aborted) stop.abort(signal.reason);
+    else signal.addEventListener('abort', onForceAbort, { once: true });
+  }
   try {
-    // A forced close strands the pending read, so race it against `signal`.
+    // A forced close strands the pending read, so race it against `stop.signal`.
     const chunks = reader[Symbol.asyncIterator]();
     while (true) {
-      const next = await raceAbort(raceAbort(chunks.next(), signal), stop.signal);
+      const next = await raceAbort(chunks.next(), stop.signal);
       if (next.done === true) break;
       const validated = validator.push(next.value);
       if (!(await processValidatedBytes(validated.feed))) break;
@@ -1557,6 +1630,7 @@ async function _recvLoop(
   } catch (error) {
     if (signal?.aborted !== true && !stop.signal.aborted) throw error;
   } finally {
+    signal?.removeEventListener('abort', onForceAbort);
     stopOnClosing();
     onDispatchDone?.(() => {});
     onStreamClosed?.(() => {});
@@ -1621,8 +1695,6 @@ function _buildStream1(req: Request): H2ServerStream {
   })) {
     headers.append(k, v);
   }
-  const body = new HttpBodyQueue();
-  body.close();
   return {
     streamId: 1,
     method: req.method,
@@ -1630,15 +1702,15 @@ function _buildStream1(req: Request): H2ServerStream {
     scheme: 'http',
     authority,
     headers,
-    trailerHeaders: new Headers(),
+    trailerHeaders: null,
     inTrailers: false,
-    body,
+    body: null,
     bodyDone: true,
     expectedContentLength: null,
     dispatched: false,
     cancelled: false,
     triggerDispatch: null,
-    seenPseudos: new Set(),
+    seenPseudos: 0,
     seenRegularHeader: false,
     headerError: null,
   };

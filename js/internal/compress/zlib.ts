@@ -76,6 +76,14 @@ const zlibSymbols = {
     parameters: ['buffer', 'i32'],
     result: 'i32',
   },
+  deflateReset: {
+    parameters: ['buffer'],
+    result: 'i32',
+  },
+  deflateBound: {
+    parameters: ['buffer', 'usize'],
+    result: 'usize',
+  },
   deflateEnd: {
     parameters: ['buffer'],
     result: 'i32',
@@ -156,41 +164,136 @@ function windowBitsForDecompress(format: ZlibCompressionFormat): number {
   if (format === 'deflate-raw') return W_RAW;
   return W_AUTO;
 }
-function deflateOneShot(data: ByteInput, windowBits: number, level: number): Uint8Array {
-  const codec = new ZlibCompressor(windowBits, level);
-  const parts = [...codec.write(data), ...codec.finish()];
-  return concat(parts);
+const _deflateStreamCache = new Map<string, ZStream>();
+const _inflateStreamCache = new Map<number, ZStream>();
+const _oneShotInflateBuf = new ArrayBuffer(CHUNK);
+
+function getOneShotDeflateStream(z: ZlibLibrary, windowBits: number, level: number): ZStream {
+  const key = `${windowBits}:${level}`;
+  let zs = _deflateStreamCache.get(key);
+  if (zs === undefined) {
+    zs = new ZStream();
+    const r0 = z.symbols.deflateInit2_(
+      zs.buffer,
+      level,
+      Z_DEFLATED,
+      windowBits,
+      8,
+      Z_DEFAULT_STRATEGY,
+      ZLIB_VERSION_BUF,
+      Z_STREAM_SIZE,
+    );
+    if (r0 !== Z_OK) throw new Error(`zlib deflateInit2_ failed (${r0})`);
+    if (_deflateStreamCache.size < 16) {
+      _deflateStreamCache.set(key, zs);
+    }
+  }
+  return zs;
 }
-function inflateOneShot(data: ByteInput, windowBits: number): Uint8Array {
+
+function getOneShotInflateStream(z: ZlibLibrary, windowBits: number): ZStream {
+  let zs = _inflateStreamCache.get(windowBits);
+  if (zs === undefined) {
+    zs = new ZStream();
+    const r0 = z.symbols.inflateInit2_(zs.buffer, windowBits, ZLIB_VERSION_BUF, Z_STREAM_SIZE);
+    if (r0 !== Z_OK) throw new Error(`zlib inflateInit2_ failed (${r0})`);
+    _inflateStreamCache.set(windowBits, zs);
+  }
+  return zs;
+}
+
+function deflateOneShot(data: ByteInput, windowBits: number, level: number): Uint8Array {
   const z = requireZlib();
   const u8 = toU8(data);
-  const zs = new ZStream();
-  const r0 = z.symbols.inflateInit2_(zs.buffer, windowBits, ZLIB_VERSION_BUF, Z_STREAM_SIZE);
-  if (r0 !== Z_OK) throw new Error(`zlib inflateInit2_ failed (${r0})`);
+  const key = `${windowBits}:${level}`;
+  const cached = _deflateStreamCache.has(key) || _deflateStreamCache.size < 16;
+  const zs = getOneShotDeflateStream(z, windowBits, level);
+  try {
+    const bound = Math.max(64, Number(z.symbols.deflateBound(zs.buffer, u8.byteLength)));
+    const outBuf = new ArrayBuffer(bound);
+    zs.setInput(u8);
+    zs.setOutput(outBuf);
+    const r = z.symbols.deflate(zs.buffer, Z_FINISH);
+    if (r === Z_STREAM_END) {
+      const produced = bound - zs.availOut;
+      return produced === bound
+        ? new Uint8Array(outBuf)
+        : new Uint8Array(outBuf, 0, produced).slice();
+    }
+    if (r !== Z_OK && r !== Z_BUF_ERROR) {
+      throw new Error(`zlib deflate error (${r})`);
+    }
+    // Rare fallback if bound was slightly tight (e.g. non-default gzip wrapper)
+    const parts: Uint8Array[] = [];
+    const first = bound - zs.availOut;
+    if (first > 0) parts.push(new Uint8Array(outBuf, 0, first).slice());
+    let rc = r;
+    while (rc !== Z_STREAM_END) {
+      zs.setOutput(_oneShotInflateBuf);
+      rc = z.symbols.deflate(zs.buffer, Z_FINISH);
+      const produced = CHUNK - zs.availOut;
+      if (produced > 0) parts.push(new Uint8Array(_oneShotInflateBuf, 0, produced).slice());
+      if (rc !== Z_OK && rc !== Z_BUF_ERROR && rc !== Z_STREAM_END) {
+        throw new Error(`zlib deflate error (${rc})`);
+      }
+    }
+    return parts.length === 1 ? parts[0]! : concat(parts);
+  } finally {
+    if (cached && _deflateStreamCache.get(key) === zs) {
+      if (z.symbols.deflateReset(zs.buffer) !== Z_OK) {
+        _deflateStreamCache.delete(key);
+        z.symbols.deflateEnd(zs.buffer);
+      }
+    } else {
+      z.symbols.deflateEnd(zs.buffer);
+    }
+  }
+}
+
+function inflateOneShot(
+  data: ByteInput,
+  windowBits: number,
+  maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+  limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+): Uint8Array {
+  const z = requireZlib();
+  const u8 = toU8(data);
+  const zs = getOneShotInflateStream(z, windowBits);
   zs.setInput(u8);
-  const outBuf = new ArrayBuffer(CHUNK);
   const parts: Uint8Array[] = [];
+  let total = 0;
   let done = false;
+  let remainingIn = 0;
   try {
     let r;
     do {
-      zs.setOutput(outBuf);
+      zs.setOutput(_oneShotInflateBuf);
       r = z.symbols.inflate(zs.buffer, Z_NO_FLUSH);
       const produced = CHUNK - zs.availOut;
-      if (produced > 0) parts.push(new Uint8Array(outBuf, 0, produced).slice());
+      if (produced > 0) {
+        if (produced > maxOutputBytes - total) {
+          throw new RangeError(`Decompressed output exceeds ${limitName} (${maxOutputBytes})`);
+        }
+        total += produced;
+        parts.push(new Uint8Array(_oneShotInflateBuf, 0, produced).slice());
+      }
       if (r === Z_STREAM_END) {
         done = true;
+        remainingIn = zs.availIn;
         break;
       }
       if (r !== Z_OK && r !== Z_BUF_ERROR) throw new TypeError(`zlib inflate error (${r})`);
     } while (zs.availIn > 0 || zs.availOut === 0);
   } finally {
-    z.symbols.inflateEnd(zs.buffer);
+    if (z.symbols.inflateReset(zs.buffer) !== Z_OK) {
+      _inflateStreamCache.delete(windowBits);
+      z.symbols.inflateEnd(zs.buffer);
+    }
   }
-  if (done && zs.availIn > 0)
+  if (done && remainingIn > 0)
     throw new TypeError('zlib inflate: trailing data after compressed stream');
   if (!done) throw new TypeError('zlib inflate: unexpected end of compressed data');
-  return concat(parts);
+  return parts.length === 1 ? parts[0]! : concat(parts);
 }
 /**
  * Compress a complete buffer with the zlib backend.
@@ -226,8 +329,13 @@ export function zlibCompress(
  *
  * @internal
  */
-export function zlibDecompress(data: ByteInput, format: ZlibCompressionFormat): Uint8Array {
-  return inflateOneShot(data, windowBitsForDecompress(format));
+export function zlibDecompress(
+  data: ByteInput,
+  format: ZlibCompressionFormat,
+  maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+  limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+): Uint8Array {
+  return inflateOneShot(data, windowBitsForDecompress(format), maxOutputBytes, limitName);
 }
 /**
  * Compress one WebSocket permessage-deflate message.
@@ -349,6 +457,8 @@ export function zlibInflateRawMessage(data: ByteInput): Uint8Array {
  *
  * @internal
  */
+const DEFLATE_TAIL = new Uint8Array([0, 0, 255, 255]);
+
 export class ZlibRawMessageInflater {
   #zlib = requireZlib();
   #zs = new ZStream();
@@ -371,10 +481,11 @@ export class ZlibRawMessageInflater {
   /**
    * Inflate one complete permessage-deflate message payload.
    *
-   * Appends the RFC 7692 `00 00 ff ff` tail, inflates, then resets the native
-   * context so the next call starts clean. Throws if the payload is not valid
-   * raw DEFLATE data, if the inflater has been closed, or — closing the
-   * inflater as a side effect — if the post-message reset fails.
+   * Feeds the payload directly followed by the RFC 7692 `00 00 ff ff` tail
+   * without copying the input, then resets the native context so the next call
+   * starts clean. Throws if the payload is not valid raw DEFLATE data, if the
+   * inflater has been closed, or — closing the inflater as a side effect — if
+   * the post-message reset fails.
    *
    * ```ts no_run
    * import { ZlibRawMessageInflater } from 'internal:compress/zlib';
@@ -386,29 +497,34 @@ export class ZlibRawMessageInflater {
   inflateMessage(data: ByteInput, maxOutputBytes: number = Number.MAX_SAFE_INTEGER): Uint8Array {
     this.#assertOpen();
     const u8 = toU8(data);
-    const input = new Uint8Array(u8.byteLength + 4);
-    input.set(u8, 0);
-    input.set([0, 0, 255, 255], u8.byteLength);
-    this.#zs.setInput(input);
     const parts: Uint8Array[] = [];
     let total = 0;
     try {
-      let r;
-      do {
-        this.#zs.setOutput(this.#outBuf);
-        r = this.#zlib.symbols.inflate(this.#zs.buffer, Z_SYNC_FLUSH);
-        const produced = CHUNK - this.#zs.availOut;
-        if (produced > 0) {
-          if (produced > maxOutputBytes - total) {
-            throw new RangeError(`Inflated message exceeds maxOutputBytes (${maxOutputBytes})`);
+      const pump = (chunk: Uint8Array): boolean => {
+        this.#zs.setInput(chunk);
+        let r: number;
+        do {
+          this.#zs.setOutput(this.#outBuf);
+          r = this.#zlib.symbols.inflate(this.#zs.buffer, Z_SYNC_FLUSH);
+          const produced = CHUNK - this.#zs.availOut;
+          if (produced > 0) {
+            if (produced > maxOutputBytes - total) {
+              throw new RangeError(`Inflated message exceeds maxOutputBytes (${maxOutputBytes})`);
+            }
+            total += produced;
+            parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
           }
-          total += produced;
-          parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
-        }
-        if (r !== Z_OK && r !== Z_BUF_ERROR && r !== Z_STREAM_END)
-          throw new Error(`zlib inflate error (${r})`);
-        if (r === Z_STREAM_END) break;
-      } while (this.#zs.availIn > 0 || this.#zs.availOut === 0);
+          if (r !== Z_OK && r !== Z_BUF_ERROR && r !== Z_STREAM_END) {
+            throw new Error(`zlib inflate error (${r})`);
+          }
+          if (r === Z_STREAM_END) return true;
+        } while (this.#zs.availIn > 0 || this.#zs.availOut === 0);
+        return false;
+      };
+      if (u8.byteLength === 0 || !pump(u8)) {
+        pump(DEFLATE_TAIL);
+      }
+      if (parts.length === 1) return parts[0]!;
       return concat(parts);
     } finally {
       const reset = this.#zlib.symbols.inflateReset(this.#zs.buffer);

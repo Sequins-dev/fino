@@ -8,6 +8,7 @@ import {
   NV_NAMELEN,
   NV_VALUE,
   NV_VALUELEN,
+  NvArena,
   buildCStringArray,
   buildNvArray,
   copyFromPtr,
@@ -226,5 +227,66 @@ describe('internal:ffi/marshal', () => {
     t.equal(h3Built.nv, 1);
     t.equal(h2Built.buf[NV_FLAGS], 0);
     t.equal(h3Built.buf[NV_FLAGS], 0);
+  });
+
+  it('NvArena packs ASCII/UTF-8 headers, lowercases names, grows dynamically, and reuses buffers', (t) => {
+    const arena = new NvArena(4, 32);
+
+    // Empty header list.
+    const empty = arena.pack([], 0);
+    t.equal(empty.nv, 0);
+
+    // Basic mixed ASCII + uppercase + UTF-8 packing.
+    const packed = arena.pack(
+      [
+        [':Status', '200'],
+        ['Content-Type', 'application/json'],
+        ['X-Unicode', 'héllo-🚀'],
+      ],
+      3,
+    );
+    t.equal(packed.nv, 3);
+    const readEntries = (buf: Uint8Array, count: number): Array<[string, string, number]> => {
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const out: Array<[string, string, number]> = [];
+      const dec = new TextDecoder();
+      for (let i = 0; i < count; i++) {
+        const off = i * NV_ENTRY_SIZE;
+        const nameAddr = dv.getBigUint64(off + NV_NAME, true);
+        const valueAddr = dv.getBigUint64(off + NV_VALUE, true);
+        const nameLen = Number(dv.getBigUint64(off + NV_NAMELEN, true));
+        const valueLen = Number(dv.getBigUint64(off + NV_VALUELEN, true));
+        const flags = buf[off + NV_FLAGS]!;
+        out.push([
+          dec.decode(copyFromPtr(boxedPtr(nameAddr), nameLen)),
+          dec.decode(copyFromPtr(boxedPtr(valueAddr), valueLen)),
+          flags,
+        ]);
+      }
+      return out;
+    };
+    t.deepEqual(readEntries(packed.buf, packed.nv), [
+      [':status', '200', 3],
+      ['content-type', 'application/json', 3],
+      ['x-unicode', 'héllo-🚀', 3],
+    ]);
+
+    // Exceed both initial entry capacity (4) and byte capacity (32) to force growth.
+    const many: Array<[string, string]> = [];
+    for (let i = 0; i < 80; i++) {
+      many.push([`X-Header-${i}`, `value-${i}-${'a'.repeat(60)}`]);
+    }
+    const grown = arena.pack(many, 1);
+    t.equal(grown.nv, 80);
+    const decodedMany = readEntries(grown.buf, grown.nv);
+    t.equal(decodedMany[0]![0], 'x-header-0');
+    t.equal(decodedMany[79]![0], 'x-header-79');
+    t.equal(decodedMany[79]![1], `value-79-${'a'.repeat(60)}`);
+
+    // Subsequent pack reuses grown buffers cleanly without leaking previous data.
+    const reused = arena.pack([['X-After', 'ok']], 0);
+    t.equal(reused.nv, 1);
+    t.equal(reused.buf, grown.buf, 'reuses the same struct backing buffer after growth');
+    t.deepEqual(readEntries(reused.buf, reused.nv), [['x-after', 'ok', 0]]);
   });
 });

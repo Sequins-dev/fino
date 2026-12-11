@@ -149,6 +149,7 @@ import {
   webTransportSettings,
   webTransportSettingsEnabled,
 } from './webtransport.ts';
+import { NvArena } from 'internal:ffi/marshal';
 import { encodeH3OriginList } from './origin.ts';
 /**
  * Re-exported from the h3 bindings module so drivers can build the native
@@ -293,10 +294,33 @@ export interface H3SessionOptions {
 }
 /** Default maximum decoded size of one HTTP field section. @internal */
 export const DEFAULT_MAX_FIELD_SECTION_SIZE = 64 * 1024;
-const _fieldEncoder = new _TextEncoder();
+function utf8ByteLength(str: string): number {
+  const len = str.length;
+  let bytes = 0;
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) {
+      bytes += 1;
+    } else if (c < 0x800) {
+      bytes += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 /** Return RFC 9114 field-list accounting for one decoded field. @internal */
 export function h3FieldSize(name: string, value: string): number {
-  return _fieldEncoder.encode(name).byteLength + _fieldEncoder.encode(value).byteLength + 32;
+  return utf8ByteLength(name) + utf8ByteLength(value) + 32;
 }
 function checkedSetting(name: string, value: number): bigint {
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -450,6 +474,13 @@ export class Nghttp3Session {
   #writeFinView = new DataView(this.#writeFinBuf);
   #writeVecBuf = new Uint8Array(_VEC_BUF_SIZE);
   #writeVecView = new DataView(this.#writeVecBuf.buffer);
+  #writeStreamIdPtr = Pointer.of(this.#writeStreamIdBuf) as ArrayBuffer;
+  #writeFinPtr = Pointer.of(this.#writeFinBuf) as ArrayBuffer;
+  #writeVecPtr = Pointer.of(this.#writeVecBuf) as ArrayBuffer;
+  #drPtr: ArrayBuffer;
+  #nvArena = new NvArena();
+  #readDataEntry = new Uint8Array(VEC_ENTRY_SIZE);
+  #readDataView = new DataView(this.#readDataEntry.buffer);
   #vecAddrBuf = new ArrayBuffer(8);
   #vecAddrView = new DataView(this.#vecAddrBuf);
   #bodySlots = new Map<bigint, BodySlot>();
@@ -523,6 +554,7 @@ export class Nghttp3Session {
     this.#conn = conn;
     this.#cbsBuf = cbsBuf;
     this.#drBuf = drBuf;
+    this.#drPtr = Pointer.of(drBuf) as ArrayBuffer;
     this.#cb = cb;
     this.#isServer = isServer;
   }
@@ -990,11 +1022,9 @@ export class Nghttp3Session {
         }
         const chunk = slot.bytes;
         const chunkAddr = Pointer.addr(chunk) as bigint;
-        const entry = new Uint8Array(VEC_ENTRY_SIZE);
-        const dv = new DataView(entry.buffer);
-        dv.setBigUint64(0, chunkAddr, true);
-        dv.setBigUint64(8, BigInt(chunk.length), true);
-        Pointer.copyTo(vecBuf, entry);
+        this.#readDataView.setBigUint64(0, chunkAddr, true);
+        this.#readDataView.setBigUint64(8, BigInt(chunk.length), true);
+        Pointer.copyTo(vecBuf, this.#readDataEntry);
         // Pin chunk in #yieldedBytes so V8 GC cannot free its backing store before
         // #drainWritesInner calls Pointer.copyFrom on the raw address we just stored.
         this.#yieldedBytes.set(streamId, chunk);
@@ -1125,32 +1155,21 @@ export class Nghttp3Session {
   ): void {
     if (this.#closed) throw new Error('session closed');
     if (!this.#qpackStreamsBound) throw new Error('H3 session QPACK streams are not bound');
-    const { buf: nvBuf, nv } = buildNvArray(headers);
+    const { ptr: nvPtr, nv } = this.#nvArena.pack(headers);
     const effectiveBody = body === undefined && trailers !== undefined ? new Uint8Array(0) : body;
-    const drPtr = effectiveBody !== undefined ? this.#ptrOf(this.#drBuf, _PTR_DR) : null;
+    const drPtr = effectiveBody !== undefined ? this.#drPtr : null;
     if (effectiveBody !== undefined) {
       this.#bodySlots.set(streamId, this.#makeBodySlot(effectiveBody, trailers));
     }
-    const rc = sym!.nghttp3_conn_submit_response(
-      this.#conn,
-      streamId,
-      this.#ptrOf(nvBuf, _PTR_NV),
-      nv,
-      drPtr,
-    ) as number;
+    const rc = sym!.nghttp3_conn_submit_response(this.#conn, streamId, nvPtr, nv, drPtr) as number;
     if (rc !== 0) throw new Error(`nghttp3_conn_submit_response failed: ${rc}`);
   }
   /** Queue a non-final 1xx response field section on a server request stream. */
   submitInformational(streamId: bigint, headers: Array<[string, string]>): void {
     if (this.#closed) throw new Error('session closed');
     if (!this.#qpackStreamsBound) throw new Error('H3 session QPACK streams are not bound');
-    const { buf: nvBuf, nv } = buildNvArray(headers);
-    const rc = sym!.nghttp3_conn_submit_info(
-      this.#conn,
-      streamId,
-      this.#ptrOf(nvBuf, _PTR_NV),
-      nv,
-    ) as number;
+    const { ptr: nvPtr, nv } = this.#nvArena.pack(headers);
+    const rc = sym!.nghttp3_conn_submit_info(this.#conn, streamId, nvPtr, nv) as number;
     if (rc !== 0) throw new Error(`nghttp3_conn_submit_info failed: ${rc}`);
   }
   /**
@@ -1179,16 +1198,16 @@ export class Nghttp3Session {
   ): void {
     if (this.#closed) throw new Error('session closed');
     if (!this.#qpackStreamsBound) throw new Error('H3 session QPACK streams are not bound');
-    const { buf: nvBuf, nv } = buildNvArray(headers);
+    const { ptr: nvPtr, nv } = this.#nvArena.pack(headers);
     const effectiveBody = body === undefined && trailers !== undefined ? new Uint8Array(0) : body;
-    const drPtr = effectiveBody !== undefined ? this.#ptrOf(this.#drBuf, _PTR_DR) : null;
+    const drPtr = effectiveBody !== undefined ? this.#drPtr : null;
     if (effectiveBody !== undefined) {
       this.#bodySlots.set(streamId, this.#makeBodySlot(effectiveBody, trailers));
     }
     const rc = sym!.nghttp3_conn_submit_request(
       this.#conn,
       streamId,
-      this.#ptrOf(nvBuf, _PTR_NV),
+      nvPtr,
       nv,
       drPtr,
       null,
@@ -1212,13 +1231,8 @@ export class Nghttp3Session {
    */
   submitTrailers(streamId: bigint, trailers: Array<[string, string]>): void {
     if (this.#closed) throw new Error('session closed');
-    const { buf: nvBuf, nv } = buildNvArray(trailers);
-    const rc = sym!.nghttp3_conn_submit_trailers(
-      this.#conn,
-      streamId,
-      this.#ptrOf(nvBuf, _PTR_NV),
-      nv,
-    ) as number;
+    const { ptr: nvPtr, nv } = this.#nvArena.pack(trailers);
+    const rc = sym!.nghttp3_conn_submit_trailers(this.#conn, streamId, nvPtr, nv) as number;
     if (rc !== 0) throw new Error(`nghttp3_conn_submit_trailers failed: ${rc}`);
   }
   /**
@@ -1451,17 +1465,17 @@ export class Nghttp3Session {
     Pointer.copyFromInto(dest, this.#vecAddrBuf, vecLen);
   }
   #drainWritesInnerSync(): void {
-    const pStreamId = this.#writeStreamIdBuf;
-    const pfin = this.#writeFinBuf;
-    const vecBuf = this.#writeVecBuf;
     const dvVec = this.#writeVecView;
+    const streamIdPtr = this.#writeStreamIdPtr;
+    const finPtr = this.#writeFinPtr;
+    const vecPtr = this.#writeVecPtr;
     while (true) {
       this.#writeStreamIdView.setBigInt64(0, -1n, true);
       const n = sym!.nghttp3_conn_writev_stream(
         this.#conn,
-        this.#ptrOf(pStreamId, _PTR_STREAM_ID),
-        this.#ptrOf(pfin, _PTR_FIN),
-        this.#ptrOf(vecBuf, _PTR_VEC),
+        streamIdPtr,
+        finPtr,
+        vecPtr,
         _MAX_VECS,
       ) as number;
       const sid = this.#writeStreamIdView.getBigInt64(0, true);
@@ -1478,13 +1492,8 @@ export class Nghttp3Session {
         const pending = [...this.#pendingTrailers];
         this.#pendingTrailers.clear();
         for (const [tsid, trailers] of pending) {
-          const { buf, nv } = buildNvArray(trailers);
-          const trc = sym!.nghttp3_conn_submit_trailers(
-            this.#conn,
-            tsid,
-            this.#ptrOf(buf, _PTR_TRAILERS),
-            nv,
-          ) as number;
+          const { ptr: nvPtr, nv } = this.#nvArena.pack(trailers);
+          const trc = sym!.nghttp3_conn_submit_trailers(this.#conn, tsid, nvPtr, nv) as number;
           if (trc === 0) {
             submittedTrailers = true;
           } else if (trc <= NGHTTP3_ERR_FATAL) {

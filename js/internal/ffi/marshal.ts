@@ -461,3 +461,145 @@ export function buildNvArray(
   }
   return { buf, nv: count };
 }
+
+/** Packed result returned by `NvArena.pack()`. Valid until the next `pack()` call. @internal */
+export interface NvArenaPacked {
+  /** Native pointer handle pointing to the start of the `nv` struct array. */
+  ptr: ArrayBuffer;
+  /** Backing struct buffer (keep reachable until native call returns). */
+  buf: Uint8Array;
+  /** Number of packed `nv` entries. */
+  nv: number;
+}
+
+/**
+ * Reusable arena for packing `nghttp2_nv` / `nghttp3_nv` header arrays.
+ *
+ * Pre-allocates and reuses a struct array buffer (`BigUint64Array` view) and a
+ * contiguous string data buffer with cached native addresses. Both libnghttp2
+ * and libnghttp3 copy `nv` contents synchronously inside `submit_*`, so one
+ * `NvArena` per session eliminates per-header `Uint8Array`, `DataView`, and
+ * `Pointer.of` churn on every request and response.
+ *
+ * @internal
+ */
+export class NvArena {
+  #structBuf: Uint8Array;
+  #structU64: BigUint64Array;
+  #structPtr: ArrayBuffer;
+  #entryCapacity: number;
+  #dataBuf: Uint8Array;
+  #dataAddr: bigint;
+
+  constructor(initialEntries = 64, initialDataBytes = 4096) {
+    this.#entryCapacity = Math.max(8, initialEntries);
+    this.#structBuf = new Uint8Array(this.#entryCapacity * NV_ENTRY_SIZE);
+    this.#structU64 = new BigUint64Array(this.#structBuf.buffer);
+    this.#structPtr = Pointer.of(this.#structBuf) as ArrayBuffer;
+    this.#dataBuf = new Uint8Array(Math.max(256, initialDataBytes));
+    this.#dataAddr = Pointer.addr(this.#dataBuf) as bigint;
+  }
+
+  #ensureEntries(count: number): void {
+    if (count <= this.#entryCapacity) return;
+    let nextCap = this.#entryCapacity;
+    while (nextCap < count) nextCap *= 2;
+    this.#entryCapacity = nextCap;
+    this.#structBuf = new Uint8Array(nextCap * NV_ENTRY_SIZE);
+    this.#structU64 = new BigUint64Array(this.#structBuf.buffer);
+    this.#structPtr = Pointer.of(this.#structBuf) as ArrayBuffer;
+  }
+
+  #ensureData(minBytes: number): void {
+    if (minBytes <= this.#dataBuf.byteLength) return;
+    let nextCap = this.#dataBuf.byteLength;
+    while (nextCap < minBytes) nextCap *= 2;
+    this.#dataBuf = new Uint8Array(nextCap);
+    this.#dataAddr = Pointer.addr(this.#dataBuf) as bigint;
+  }
+
+  /**
+   * Pack `headers` into the reusable buffers.
+   *
+   * Header names are lowercased per HTTP/2 and HTTP/3 rules; ASCII names and
+   * values are written directly with zero intermediate allocations. The
+   * returned pointer and buffer remain valid until the next `pack()` call on
+   * this arena.
+   */
+  pack(headers: ReadonlyArray<readonly [string, string]>, flags = 0): NvArenaPacked {
+    const count = headers.length;
+    if (count === 0) {
+      return { ptr: this.#structPtr, buf: this.#structBuf, nv: 0 };
+    }
+    this.#ensureEntries(count);
+
+    // Conservative upper bound: each UTF-16 code unit encodes to at most 3 UTF-8 bytes.
+    let maxBytes = 0;
+    for (let i = 0; i < count; i++) {
+      const pair = headers[i]!;
+      maxBytes += (pair[0].length + pair[1].length) * 3;
+    }
+    this.#ensureData(maxBytes);
+
+    const dataBuf = this.#dataBuf;
+    const dataAddr = this.#dataAddr;
+    const u64 = this.#structU64;
+    const flagsBig = BigInt(flags);
+    let dataOffset = 0;
+
+    for (let i = 0; i < count; i++) {
+      const pair = headers[i]!;
+      const rawName = pair[0];
+      const rawValue = pair[1];
+
+      // Encode lowercase header name
+      const nameStart = dataOffset;
+      let ascii = true;
+      for (let j = 0; j < rawName.length; j++) {
+        let c = rawName.charCodeAt(j);
+        if (c > 127) {
+          ascii = false;
+          break;
+        }
+        if (c >= 65 && c <= 90) c += 32;
+        dataBuf[dataOffset++] = c;
+      }
+      if (!ascii) {
+        dataOffset = nameStart;
+        const nb = encodeLowerHeaderName(rawName);
+        dataBuf.set(nb, dataOffset);
+        dataOffset += nb.byteLength;
+      }
+      const nameLen = dataOffset - nameStart;
+
+      // Encode header value
+      const valStart = dataOffset;
+      ascii = true;
+      for (let j = 0; j < rawValue.length; j++) {
+        const c = rawValue.charCodeAt(j);
+        if (c > 127) {
+          ascii = false;
+          break;
+        }
+        dataBuf[dataOffset++] = c;
+      }
+      if (!ascii) {
+        dataOffset = valStart;
+        const vb = encodeUtf8(rawValue);
+        dataBuf.set(vb, dataOffset);
+        dataOffset += vb.byteLength;
+      }
+      const valLen = dataOffset - valStart;
+
+      // NV_ENTRY_SIZE is 40 bytes = 5 × 64-bit words
+      const w = i * 5;
+      u64[w] = dataAddr + BigInt(nameStart);
+      u64[w + 1] = dataAddr + BigInt(valStart);
+      u64[w + 2] = BigInt(nameLen);
+      u64[w + 3] = BigInt(valLen);
+      u64[w + 4] = flagsBig;
+    }
+
+    return { ptr: this.#structPtr, buf: this.#structBuf, nv: count };
+  }
+}

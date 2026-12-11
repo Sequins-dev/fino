@@ -131,6 +131,33 @@ const SUPPORTED_JWS_ALGS = new Set<string>([
 
 const NUMERIC_DATE_CLAIMS = new Set(['exp', 'nbf', 'iat']);
 
+const _cryptoKeyCache = new WeakMap<Jwk, Map<string, Promise<CryptoKey>>>();
+
+function cachedCryptoKey(jwk: Jwk, alg: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {
+  let byAlg = _cryptoKeyCache.get(jwk);
+  if (byAlg === undefined) {
+    byAlg = new Map<string, Promise<CryptoKey>>();
+    _cryptoKeyCache.set(jwk, byAlg);
+  }
+  const cacheKey = `${alg}\0${usage}`;
+  const existing = byAlg.get(cacheKey);
+  if (existing !== undefined) return existing;
+
+  let effectiveKey: Jwk;
+  if (usage === 'verify') {
+    const pub = jwk.kty === 'oct' ? jwk : jwk.toPublic();
+    effectiveKey = pub.alg === undefined ? Jwk.from({ ...pub, alg }) : pub;
+  } else {
+    effectiveKey = jwk.alg === alg ? jwk : Jwk.from({ ...jwk, alg });
+  }
+  const promise = effectiveKey.toCryptoKey([usage]);
+  byAlg.set(cacheKey, promise);
+  promise.catch(() => {
+    if (byAlg!.get(cacheKey) === promise) byAlg!.delete(cacheKey);
+  });
+  return promise;
+}
+
 /** Reject any JOSE `crit` header (including empty `[]`, per RFC 7515 §4.1.11) since no critical extensions are supported. */
 export function rejectUnsupportedCrit(header: Record<string, unknown>): void {
   if (header.crit === undefined) return;
@@ -313,10 +340,12 @@ export async function jwtSign(
     ...options.header,
   };
   const signingInput = `${base64urlJson(header)}.${base64urlJson(body)}`;
-  const cryptoKey = await Jwk.from({
-    ...key,
-    alg,
-  }).toCryptoKey(['sign']);
+  const cryptoKey = await (key instanceof Jwk
+    ? cachedCryptoKey(key, alg, 'sign')
+    : Jwk.from({
+        ...key,
+        alg,
+      }).toCryptoKey(['sign']));
   let signature: Uint8Array = new Uint8Array(
     (await crypto.subtle.sign(
       signAlgorithm(alg),
@@ -352,9 +381,7 @@ export async function jwtVerify(
     use: 'sig',
     key_ops: ['verify'],
   });
-  const key = selectedKey.kty === 'oct' ? selectedKey : selectedKey.toPublic();
-  const effectiveKey = key.alg === undefined ? Jwk.from({ ...key, alg }) : key;
-  const cryptoKey = await effectiveKey.toCryptoKey(['verify']);
+  const cryptoKey = await cachedCryptoKey(selectedKey, alg, 'verify');
   const signature = base64urlDecode(parts[2]!);
   const ok = await crypto.subtle.verify(
     signAlgorithm(alg as JwtAlgorithm),

@@ -208,11 +208,21 @@ export function brotliCompress(data: ByteInput, opts?: BrotliCompressionOptions)
   return new Uint8Array(outBuf, 0, actual).slice();
 }
 const DEFAULT_MAX_DECOMPRESS_BYTES = 256 * 1024 * 1024;
+const _oneShotBrotliOutBuf = new ArrayBuffer(CHUNK);
+const _oneShotBrotliOutAddr = Pointer.addr(_oneShotBrotliOutBuf);
+const _oneShotAvailInBuf = new ArrayBuffer(8);
+const _oneShotNextInBuf = new ArrayBuffer(8);
+const _oneShotAvailOutBuf = new ArrayBuffer(8);
+const _oneShotNextOutBuf = new ArrayBuffer(8);
+const _oneShotDvAI = new DataView(_oneShotAvailInBuf);
+const _oneShotDvNI = new DataView(_oneShotNextInBuf);
+const _oneShotDvAO = new DataView(_oneShotAvailOutBuf);
+const _oneShotDvNO = new DataView(_oneShotNextOutBuf);
 /**
  * Decompress a complete Brotli buffer.
  *
- * The output buffer grows up to an internal 256 MiB limit. Throws when input is
- * malformed, output would exceed that limit, or Brotli is unavailable.
+ * The output buffer grows up to `maxOutputBytes` (default 256 MiB). Throws when
+ * input is malformed, output would exceed that limit, or Brotli is unavailable.
  *
  * ```typescript no_run
  * import { brotliCompress, brotliDecompress } from 'internal:compress/brotli';
@@ -222,9 +232,77 @@ const DEFAULT_MAX_DECOMPRESS_BYTES = 256 * 1024 * 1024;
  *
  * @internal
  */
-export function brotliDecompress(data: ByteInput): Uint8Array {
-  const decoder = new BrotliDecompressor(DEFAULT_MAX_DECOMPRESS_BYTES);
-  return collectBrotliTransform(decoder, [data]);
+export function brotliDecompress(
+  data: ByteInput,
+  maxOutputBytes: number = DEFAULT_MAX_DECOMPRESS_BYTES,
+  limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+): Uint8Array {
+  const brotli = requireBrotliDecoder();
+  const u8 = toU8(data);
+  const state = brotli.symbols.BrotliDecoderCreateInstance(null, null, null);
+  if (!state) throw new Error('BrotliDecoderCreateInstance failed');
+  try {
+    const inputAddr = u8.byteLength > 0 ? Pointer.addr(u8) : 0n;
+    _oneShotDvAI.setBigUint64(0, BigInt(u8.byteLength), true);
+    _oneShotDvNI.setBigUint64(0, inputAddr, true);
+    let total = 0;
+    let firstChunk: Uint8Array | null = null;
+    let parts: Uint8Array[] | null = null;
+    let finished = false;
+    while (true) {
+      _oneShotDvAO.setBigUint64(0, BigInt(CHUNK), true);
+      _oneShotDvNO.setBigUint64(0, _oneShotBrotliOutAddr, true);
+      const result = brotli.symbols.BrotliDecoderDecompressStream(
+        state,
+        _oneShotAvailInBuf,
+        _oneShotNextInBuf,
+        _oneShotAvailOutBuf,
+        _oneShotNextOutBuf,
+        null,
+      );
+      const produced = CHUNK - Number(_oneShotDvAO.getBigUint64(0, true));
+      if (produced > 0) {
+        if (produced > maxOutputBytes - total) {
+          throw new RangeError(`Decompressed output exceeds ${limitName} (${maxOutputBytes})`);
+        }
+        total += produced;
+        const copy = new Uint8Array(_oneShotBrotliOutBuf, 0, produced).slice();
+        if (firstChunk === null) {
+          firstChunk = copy;
+        } else {
+          if (parts === null) parts = [firstChunk];
+          parts.push(copy);
+        }
+      }
+      if (result === BROTLI_DECODER_RESULT_SUCCESS) {
+        const remaining = Number(_oneShotDvAI.getBigUint64(0, true));
+        if (remaining > 0) {
+          throw new TypeError(
+            'BrotliDecoderDecompressStream failed: trailing data after compressed stream',
+          );
+        }
+        finished = true;
+        break;
+      }
+      if (result === BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+        break;
+      }
+      if (result !== BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+        throw new TypeError(`BrotliDecoderDecompressStream failed (result=${result})`);
+      }
+    }
+    if (!finished) {
+      throw new TypeError(
+        'BrotliDecoderDecompressStream failed: unexpected end of compressed data',
+      );
+    }
+    if (parts !== null) return concat(parts);
+    return firstChunk ?? new Uint8Array(0);
+  } finally {
+    try {
+      brotli.symbols.BrotliDecoderDestroyInstance(state);
+    } catch {}
+  }
 }
 abstract class BrotliCodec extends AbstractCompressionTransform {
   #state: NativePointer | null;

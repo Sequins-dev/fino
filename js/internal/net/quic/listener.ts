@@ -181,21 +181,29 @@ export class QuicListener {
   async #runTransportLoop(transport: QuicDatagramTransport): Promise<void> {
     while (!this.#closed && !transport.closed) {
       try {
-        const batchCount = transport.recvBatchEach?.(
-          MAX_BATCH_READ_PACKETS_PER_TURN,
-          NGTCP2_MAX_UDP_PAYLOAD_SIZE,
-          (data, addr, ecn, path) => {
-            this.endpoint[quicEndpointInternals.handleDatagram](
-              this,
-              transport,
-              transport.address,
-              data,
-              addr,
-              ecn,
-              path,
+        let batchCount: number | undefined;
+        if (transport.recvBatchEach !== undefined) {
+          this.endpoint[quicEndpointInternals.beginReceiveBatch]();
+          try {
+            batchCount = transport.recvBatchEach(
+              MAX_BATCH_READ_PACKETS_PER_TURN,
+              NGTCP2_MAX_UDP_PAYLOAD_SIZE,
+              (data, addr, ecn, path) => {
+                this.endpoint[quicEndpointInternals.handleDatagram](
+                  this,
+                  transport,
+                  transport.address,
+                  data,
+                  addr,
+                  ecn,
+                  path,
+                );
+              },
             );
-          },
-        );
+          } finally {
+            this.endpoint[quicEndpointInternals.endReceiveBatch]();
+          }
+        }
         if (batchCount !== undefined) {
           if (batchCount >= MAX_BATCH_READ_PACKETS_PER_TURN) {
             await runtimeDelay(this.endpoint[quicEndpointInternals.runtime](), 0);

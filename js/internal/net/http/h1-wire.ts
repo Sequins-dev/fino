@@ -13,10 +13,9 @@
  *
  * @internal
  */
-import { asByteView, concatBytes, copyBytes } from 'fino:bytes';
+import { asByteView, concatBytes } from 'fino:bytes';
 import { isBodylessStatus, responseHasBody } from './semantics.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
-import { Scanner } from '../../../parsing/scanner.ts';
 import { Headers, _headerTokenList, _parseHeaderLine, _parseHeaders } from './headers.ts';
 import {
   HTTP_INTERNAL as INTERNAL,
@@ -164,10 +163,15 @@ function _createReader(source: AsyncByteSource) {
   let offset = 0;
   let done = false;
   function _findDoubleCRLF(bytes: Uint8Array, start: number = 0): number {
-    for (let i = start; i + 3 < bytes.byteLength; i++) {
-      if (bytes[i] === CR && bytes[i + 1] === LF && bytes[i + 2] === CR && bytes[i + 3] === LF) {
-        return i + 4;
+    const limit = bytes.byteLength - 3;
+    let i = start;
+    while (i < limit) {
+      const cr = bytes.indexOf(CR, i);
+      if (cr < 0 || cr >= limit) return -1;
+      if (bytes[cr + 1] === LF && bytes[cr + 2] === CR && bytes[cr + 3] === LF) {
+        return cr + 4;
       }
+      i = cr + 1;
     }
     return -1;
   }
@@ -372,6 +376,24 @@ function _createReader(source: AsyncByteSource) {
     // Read bytes until CRLF and return them as a Uint8Array (excluding CRLF),
     // rejecting lines longer than `maxBytes` without buffering unbounded data.
     async function readLine(maxBytes: number): Promise<Uint8Array> {
+      // Synchronous single-chunk fast path: CRLF is already in `buf`.
+      if (buf !== null && offset < buf.byteLength) {
+        const start = offset;
+        const limit = Math.min(buf.byteLength, start + maxBytes + 1);
+        const cr = buf.indexOf(CR, start);
+        if (cr >= 0 && cr < limit) {
+          if (cr - start > maxBytes) {
+            throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
+          }
+          if (cr + 1 < buf.byteLength) {
+            if (buf[cr + 1] !== LF) {
+              throw new Error('Expected LF after CR in chunk size line');
+            }
+            offset = cr + 2;
+            return buf.subarray(start, cr);
+          }
+        }
+      }
       const parts: Uint8Array[] = [];
       let total = 0;
       while (true) {
@@ -380,21 +402,26 @@ function _createReader(source: AsyncByteSource) {
         if (current === null) throw new Error('Unexpected end of chunked stream');
         const start = offset;
         const limit = Math.min(current.byteLength, start + (maxBytes - total) + 1);
-        while (offset < limit) {
-          if (current[offset] === CR) {
-            const len = offset - start;
-            if (total + len > maxBytes) {
-              throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
-            }
-            parts.push(current.subarray(start, offset));
-            total += len;
-            offset++;
-            const lf = await readByte();
-            if (lf !== LF) throw new Error('Expected LF after CR in chunk size line');
-            return _concat(parts, total);
+        const cr = current.indexOf(CR, start);
+        if (cr >= 0 && cr < limit) {
+          const len = cr - start;
+          if (total + len > maxBytes) {
+            throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
           }
-          offset++;
+          offset = cr + 1;
+          let lf: number;
+          if (offset < current.byteLength) {
+            lf = current[offset++]!;
+          } else {
+            lf = await readByte();
+          }
+          if (lf !== LF) throw new Error('Expected LF after CR in chunk size line');
+          if (parts.length === 0) return current.subarray(start, cr);
+          parts.push(current.subarray(start, cr));
+          total += len;
+          return _concat(parts, total);
         }
+        offset = limit;
         const len = offset - start;
         if (total + len > maxBytes) {
           throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
@@ -462,10 +489,19 @@ function _createReader(source: AsyncByteSource) {
       offset += take;
       chunkRemaining -= take;
       if (chunkRemaining === 0) {
-        const cr = await readByte();
-        const lf = await readByte();
-        if (cr !== CR || lf !== LF) {
-          throw new Error('Expected CRLF after chunk data');
+        if (buf !== null && offset + 2 <= buf.byteLength) {
+          const cr = buf[offset]!;
+          const lf = buf[offset + 1]!;
+          offset += 2;
+          if (cr !== CR || lf !== LF) {
+            throw new Error('Expected CRLF after chunk data');
+          }
+        } else {
+          const cr = await readByte();
+          const lf = await readByte();
+          if (cr !== CR || lf !== LF) {
+            throw new Error('Expected CRLF after chunk data');
+          }
         }
       }
       return {
@@ -495,27 +531,65 @@ function _createReader(source: AsyncByteSource) {
     chunkedBodyIterator,
   };
 }
+function _isProtocolToken(str: string, start: number, end: number): boolean {
+  if (start >= end) return false;
+  for (let i = start; i < end; i++) {
+    const c = str.charCodeAt(i);
+    if (c <= 32 || c >= 127 || c === 44 || c === 58 || c === 59) return false;
+  }
+  return true;
+}
+
 function _parseRequestLine(firstLine: string): {
   method: string;
   path: string;
   version: string;
 } {
-  const scanner = new Scanner(firstLine, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  const method = scanner.readToken('method').toUpperCase();
-  scanner.expect(' ', 'expected space after request method');
-  const path = scanner.eatUntil((c) => c === SPACE);
-  if (path === '') throw new Error('Malformed request line: missing request target');
-  scanner.expect(' ', 'expected space after request target');
-  const version = scanner.readToken('HTTP version');
-  if (!scanner.done) throw new Error('Malformed request line: unexpected data after HTTP version');
+  const sp1 = firstLine.indexOf(' ');
+  if (sp1 <= 0 || !_isProtocolToken(firstLine, 0, sp1)) {
+    throw new Error('Malformed request line: expected method');
+  }
+  const sp2 = firstLine.indexOf(' ', sp1 + 1);
+  if (sp2 < 0) {
+    if (sp1 + 1 >= firstLine.length) {
+      throw new Error('Malformed request line: missing request target');
+    }
+    throw new Error('Malformed request line: expected space after request target');
+  }
+  if (sp2 === sp1 + 1) {
+    throw new Error('Malformed request line: missing request target');
+  }
+  const versionStart = sp2 + 1;
+  const len = firstLine.length;
+  if (!_isProtocolToken(firstLine, versionStart, len)) {
+    throw new Error('Malformed request line: unexpected data after HTTP version');
+  }
+  const rawMethod = firstLine.slice(0, sp1);
+  let hasLower = false;
+  for (let i = 0; i < rawMethod.length; i++) {
+    const c = rawMethod.charCodeAt(i);
+    if (c >= 97 && c <= 122) {
+      hasLower = true;
+      break;
+    }
+  }
   return {
-    method,
-    path,
-    version,
+    method: hasLower ? rawMethod.toUpperCase() : rawMethod,
+    path: firstLine.slice(sp1 + 1, sp2),
+    version: firstLine.slice(versionStart),
   };
+}
+function _trustedPathFromTarget(target: string): string | undefined {
+  if (!target.startsWith('/')) return undefined;
+  const q = target.indexOf('?');
+  const pathname = q < 0 ? target : target.slice(0, q);
+  for (let i = 0; i < pathname.length; i++) {
+    const c = pathname.charCodeAt(i);
+    // Defer to URL parsing for dot-segments, backslashes, fragments, or control/non-ASCII chars.
+    if (c <= 32 || c >= 127 || c === 92 || c === 35) return undefined;
+    if (c === 46 && i > 0 && pathname.charCodeAt(i - 1) === 47) return undefined;
+  }
+  return pathname;
 }
 function _urlFromRequestTarget(path: string, headers: Headers): string {
   const host = headers.get('host');
@@ -539,24 +613,26 @@ export function _parseResponseLine(firstLine: string): {
   status: number;
   statusText: string;
 } {
-  const scanner = new Scanner(firstLine, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  const version = scanner.readToken('HTTP version');
-  scanner.expect(' ', 'expected space after HTTP version');
-  const status = scanner.readStrictInt({
-    name: 'status',
-    min: 100,
-    max: 999,
-  });
-  let statusText = '';
-  if (!scanner.done) {
-    scanner.expect(' ', 'expected space after status code');
-    const mark = scanner.mark();
-    scanner.eatWhile(() => true);
-    statusText = scanner.text(mark);
+  const sp1 = firstLine.indexOf(' ');
+  if (sp1 <= 0 || !_isProtocolToken(firstLine, 0, sp1)) {
+    throw new Error('Malformed response line: expected HTTP version');
   }
+  const version = firstLine.slice(0, sp1);
+  const statusStart = sp1 + 1;
+  const len = firstLine.length;
+  const sp2 = firstLine.indexOf(' ', statusStart);
+  const statusEnd = sp2 < 0 ? len : sp2;
+  if (statusEnd - statusStart !== 3) {
+    throw new Error('Malformed response line: invalid status');
+  }
+  const d0 = firstLine.charCodeAt(statusStart) - 48;
+  const d1 = firstLine.charCodeAt(statusStart + 1) - 48;
+  const d2 = firstLine.charCodeAt(statusStart + 2) - 48;
+  if (d0 < 1 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9) {
+    throw new Error('Malformed response line: invalid status');
+  }
+  const status = d0 * 100 + d1 * 10 + d2;
+  const statusText = sp2 < 0 ? '' : firstLine.slice(sp2 + 1);
   return {
     version,
     status,
@@ -626,15 +702,14 @@ function _bodyFraming(headers: Headers, isRequest: boolean, statusCode: number):
     if (values.length === 0) throw new Error('Invalid Content-Length: empty');
     let first: number | null = null;
     for (const value of values) {
-      const scanner = new Scanner(value, {
-        encoding: 'ascii',
-        format: 'http',
-      });
-      const length = scanner.readStrictInt({
-        name: 'Content-Length',
-        min: 0,
-      });
-      if (!scanner.done) throw new Error(`Invalid Content-Length: "${value}"`);
+      if (value.length === 0) throw new Error(`Invalid Content-Length: "${value}"`);
+      let length = 0;
+      for (let i = 0; i < value.length; i++) {
+        const d = value.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) throw new Error(`Invalid Content-Length: "${value}"`);
+        length = length * 10 + d;
+        if (!Number.isSafeInteger(length)) throw new Error(`Invalid Content-Length: "${value}"`);
+      }
       if (first === null) first = length;
       else if (length !== first) {
         throw new Error(`Conflicting Content-Length values: "${cl}"`);
@@ -651,23 +726,27 @@ function _bodyFraming(headers: Headers, isRequest: boolean, statusCode: number):
   return { type: 'eof' };
 }
 function _parseChunkSizeLine(lineBytes: Uint8Array): number {
-  const scanner = new Scanner(lineBytes, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  let size: number;
-  try {
-    size = scanner.readStrictInt({
-      radix: 16,
-      name: 'chunk size',
-      min: 0,
-    });
-    scanner.skipSpaceTab();
-  } catch (_) {
+  const len = lineBytes.byteLength;
+  let i = 0;
+  let size = 0;
+  while (i < len) {
+    const b = lineBytes[i]!;
+    let digit: number;
+    if (b >= 48 && b <= 57) digit = b - 48;
+    else if (b >= 97 && b <= 102) digit = b - 87;
+    else if (b >= 65 && b <= 70) digit = b - 55;
+    else break;
+    size = size * 16 + digit;
+    if (!Number.isSafeInteger(size)) {
+      throw new Error('Invalid chunk size: ' + decodeUtf8(lineBytes));
+    }
+    i++;
+  }
+  if (i === 0) throw new Error('Invalid chunk size: ' + decodeUtf8(lineBytes));
+  while (i < len && (lineBytes[i] === SPACE || lineBytes[i] === 9)) i++;
+  if (i < len && lineBytes[i] !== 59) {
     throw new Error('Invalid chunk size: ' + decodeUtf8(lineBytes));
   }
-  if (!scanner.done && scanner.peekCode() !== 59)
-    throw new Error('Invalid chunk size: ' + decodeUtf8(lineBytes));
   // Chunk extensions are intentionally ignored, but the size itself must be a
   // complete hexadecimal token rather than parseInt's permissive prefix parse.
   return size;
@@ -712,6 +791,7 @@ export async function parseRequest(
   return new Request(INTERNAL, {
     method,
     url,
+    path: _trustedPathFromTarget(path),
     version,
     headers,
     body,
@@ -843,6 +923,19 @@ function _validateWireStatusText(statusText: string): void {
     throw new TypeError('HTTP response statusText must not contain CR or LF');
   }
 }
+/**
+ * Optional wire-level header overrides for `_buildResponseHead` so drivers can
+ * emit `Content-Length` / `Connection` without cloning `res.headers`.
+ *
+ * @internal
+ */
+export interface ResponseHeadOverrides {
+  version?: string;
+  contentLength?: string | null;
+  connection?: string | null;
+  omitContentLength?: boolean;
+}
+
 /** Serialize HTTP response headers to a string (status-line + headers + CRLF).
  *
  * Body bytes are not included. The version defaults to HTTP/1.1 when unset.
@@ -851,15 +944,29 @@ function _validateWireStatusText(statusText: string): void {
  * const head = _buildResponseHead(new Response('ok'));
  * ```
  */
-export function _buildResponseHead(res: Response): string {
-  const version = res.version || 'HTTP/1.1';
+export function _buildResponseHead(res: Response, overrides?: ResponseHeadOverrides): string {
+  const version = overrides?.version || res.version || 'HTTP/1.1';
   const status = res.status != null ? res.status : 200;
   const statusText = res.statusText != null ? res.statusText : '';
   _validateWireStatusText(statusText);
   let head = version + ' ' + status + (statusText ? ' ' + statusText : '') + '\r\n';
-  for (const [name, value] of res.headers) {
-    head += name + ': ' + value + '\r\n';
+  const clOverride = overrides?.contentLength ?? null;
+  const connOverride = overrides?.connection ?? null;
+  const omitCl = overrides?.omitContentLength === true || clOverride !== null;
+  const omitConn = connOverride !== null;
+  if (typeof (res.headers as { _forEachRaw?: unknown })._forEachRaw === 'function') {
+    res.headers._forEachRaw((name, value) => {
+      if ((omitCl && name === 'content-length') || (omitConn && name === 'connection')) return;
+      head += name + ': ' + value + '\r\n';
+    });
+  } else {
+    for (const [name, value] of res.headers) {
+      if ((omitCl && name === 'content-length') || (omitConn && name === 'connection')) continue;
+      head += name + ': ' + value + '\r\n';
+    }
   }
+  if (clOverride !== null) head += 'content-length: ' + clOverride + '\r\n';
+  if (connOverride !== null) head += 'connection: ' + connOverride + '\r\n';
   head += '\r\n';
   return head;
 }
@@ -1051,6 +1158,7 @@ export function connectionParser(source: AsyncIterable<Uint8Array>): {
   function _requestFromRaw(raw: Uint8Array): Request {
     let method: string;
     let url: string;
+    let trustedPath: string | undefined;
     let version: string;
     let headers: Headers;
     let framing: BodyFraming;
@@ -1060,6 +1168,7 @@ export function connectionParser(source: AsyncIterable<Uint8Array>): {
       const line = _parseRequestLine(parsed.firstLine);
       method = line.method;
       version = line.version;
+      trustedPath = _trustedPathFromTarget(line.path);
       url = _urlFromRequestTarget(line.path, headers);
       framing = _bodyFraming(headers, true, 0);
     } catch (e) {
@@ -1080,6 +1189,7 @@ export function connectionParser(source: AsyncIterable<Uint8Array>): {
     return new Request(INTERNAL, {
       method,
       url,
+      path: trustedPath,
       version,
       headers,
       body,

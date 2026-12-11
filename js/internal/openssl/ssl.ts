@@ -1044,18 +1044,81 @@ export function sslCtxSetAlpnServerProtos(ctx: object, protocols: string[]): obj
   return cb;
 }
 
+/**
+ * Bounded LRU cache for Realm-scoped native client `SSL_CTX*` handles.
+ *
+ * Keeps at most `maxEntries` contexts alive per Realm. OpenSSL increments the
+ * `SSL_CTX` reference count on `SSL_new(ctx)`, so freeing an evicted context
+ * with `SSL_CTX_free` is safe even while live `SSL*` sessions reference it.
+ *
+ * @internal
+ */
+export class SslClientContextCache<T = object> {
+  #entries = new Map<string, T>();
+  #maxEntries: number;
+  #destroy: (ctx: T) => void;
+
+  constructor(
+    maxEntries = 32,
+    destroy: (ctx: T) => void = sslCtxFree as unknown as (ctx: T) => void,
+  ) {
+    this.#maxEntries = Math.max(1, maxEntries);
+    this.#destroy = destroy;
+  }
+
+  /** Number of cached contexts currently retained. */
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  /** Look up a cached context by key, promoting it to most-recently-used. */
+  get(key: string): T | undefined {
+    const existing = this.#entries.get(key);
+    if (existing === undefined) return undefined;
+    // Refresh LRU order
+    this.#entries.delete(key);
+    this.#entries.set(key, existing);
+    return existing;
+  }
+
+  /** Return an existing cached context or create, insert, and evict LRU if full. */
+  getOrCreate(key: string, create: () => T): T {
+    const existing = this.get(key);
+    if (existing !== undefined) return existing;
+    const created = create();
+    if (this.#entries.size >= this.#maxEntries) {
+      const oldestKey = this.#entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.#entries.get(oldestKey)!;
+        this.#entries.delete(oldestKey);
+        this.#destroy(oldest);
+      }
+    }
+    this.#entries.set(key, created);
+    return created;
+  }
+
+  /** Free and remove all cached contexts. */
+  clear(): void {
+    for (const ctx of this.#entries.values()) {
+      this.#destroy(ctx);
+    }
+    this.#entries.clear();
+  }
+}
+
 /** Read up to `len` decrypted bytes into `buf`. @internal */
 export function sslRead(ssl: object, buf: ArrayBuffer | ArrayBufferView, len: number): number {
-  const lib = requireSsl();
-  clearErrorQueue();
-  return lib.symbols.SSL_read(ssl, buf, len);
+  const n = requireSsl().symbols.SSL_read(ssl, buf, len);
+  if (n === 0) clearErrorQueue();
+  return n;
 }
 
 /** Write `len` bytes from `buf` over TLS. @internal */
 export function sslWrite(ssl: object, buf: Uint8Array | ArrayBuffer, len: number): number {
-  const lib = requireSsl();
-  clearErrorQueue();
-  return lib.symbols.SSL_write(ssl, buf, len);
+  const n = requireSsl().symbols.SSL_write(ssl, buf, len);
+  if (n === 0) clearErrorQueue();
+  return n;
 }
 
 /** Initiate or continue the TLS shutdown sequence. @internal */

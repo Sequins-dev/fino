@@ -1127,6 +1127,13 @@ const _quicEndpointInternals_loadAddressToken: unique symbol = Symbol(
 const _quicEndpointInternals_handleDatagram: unique symbol = Symbol(
   'fino.quic.endpoint.handleDatagram',
 );
+const _quicEndpointInternals_beginReceiveBatch: unique symbol = Symbol(
+  'fino.quic.endpoint.beginReceiveBatch',
+);
+const _quicEndpointInternals_endReceiveBatch: unique symbol = Symbol(
+  'fino.quic.endpoint.endReceiveBatch',
+);
+const _quicEndpointInternals_deferTimer: unique symbol = Symbol('fino.quic.endpoint.deferTimer');
 export const quicEndpointInternals = {
   inspectAddressValidationStats: _quicEndpointInternals_inspectAddressValidationStats,
   bindTransport: _quicEndpointInternals_bindTransport,
@@ -1144,6 +1151,9 @@ export const quicEndpointInternals = {
   storeAddressToken: _quicEndpointInternals_storeAddressToken,
   loadAddressToken: _quicEndpointInternals_loadAddressToken,
   handleDatagram: _quicEndpointInternals_handleDatagram,
+  beginReceiveBatch: _quicEndpointInternals_beginReceiveBatch,
+  endReceiveBatch: _quicEndpointInternals_endReceiveBatch,
+  deferTimer: _quicEndpointInternals_deferTimer,
 } as const;
 const _quicListenerInternals_ctx: unique symbol = Symbol('fino.quic.listener.ctx');
 const _quicListenerInternals_start: unique symbol = Symbol('fino.quic.listener.start');
@@ -1334,6 +1344,9 @@ const _quicConnectionInternals_removeStream: unique symbol = Symbol(
 const _quicConnectionInternals_onAckedStreamDataOffset: unique symbol = Symbol(
   'fino.quic.connection.onAckedStreamDataOffset',
 );
+const _quicConnectionInternals_flushDeferredTimer: unique symbol = Symbol(
+  'fino.quic.connection.flushDeferredTimer',
+);
 export const quicConnectionInternals = {
   isClosedForInternalUse: _quicConnectionInternals_isClosedForInternalUse,
   roleForStats: _quicConnectionInternals_roleForStats,
@@ -1396,6 +1409,7 @@ export const quicConnectionInternals = {
   selectPreferredAddress: _quicConnectionInternals_selectPreferredAddress,
   removeStream: _quicConnectionInternals_removeStream,
   onAckedStreamDataOffset: _quicConnectionInternals_onAckedStreamDataOffset,
+  flushDeferredTimer: _quicConnectionInternals_flushDeferredTimer,
 } as const;
 const _quicStreamInternals_reserveWrite: unique symbol = Symbol('fino.quic.stream.reserveWrite');
 const _quicStreamInternals_queueWrite: unique symbol = Symbol('fino.quic.stream.queueWrite');

@@ -18,6 +18,7 @@ import { Pointer } from 'fino:ffi';
 import { cstr } from 'internal:ffi/marshal';
 import { randomOverride } from 'internal:runtime/random';
 import {
+  clearErrorQueue,
   getErrorString,
   isCryptoAvailable,
   ptrPtrBuf,
@@ -99,20 +100,31 @@ function _normalizeDigestAlgorithm(algorithm: string): DigestAlgorithm {
   }
 }
 
+const _mdCache: Partial<Record<DigestAlgorithm, object>> = {};
+
 function _getMd(algorithm: DigestAlgorithm): object {
+  const cached = _mdCache[algorithm];
+  if (cached !== undefined) return cached;
   const lib = requireCrypto();
+  let md: object;
   switch (algorithm) {
     case 'sha-1':
-      return lib.symbols.EVP_sha1();
+      md = lib.symbols.EVP_sha1();
+      break;
     case 'sha-256':
-      return lib.symbols.EVP_sha256();
+      md = lib.symbols.EVP_sha256();
+      break;
     case 'sha-384':
-      return lib.symbols.EVP_sha384();
+      md = lib.symbols.EVP_sha384();
+      break;
     case 'sha-512':
-      return lib.symbols.EVP_sha512();
+      md = lib.symbols.EVP_sha512();
+      break;
     default:
       throw new Error(`Unsupported digest algorithm: ${algorithm}`);
   }
+  _mdCache[algorithm] = md;
+  return md;
 }
 
 function _normalizeCipherAlgorithm(algorithm: string): CipherAlgorithm {
@@ -156,6 +168,55 @@ export function randBytes(buf: ArrayBuffer, len: number): void {
 // ---------------------------------------------------------------------------
 // Digest
 // ---------------------------------------------------------------------------
+// Realm-local reusable scratch buffers and EVP contexts for synchronous one-shot calls.
+// Single-threaded Realm execution guarantees these synchronous helpers cannot re-enter.
+const _outlenBuf = new ArrayBuffer(4);
+const _outlenView = new DataView(_outlenBuf);
+const _finalLenBuf = new ArrayBuffer(4);
+const _finalLenView = new DataView(_finalLenBuf);
+const _finalBuf = new ArrayBuffer(32);
+const _finalU8 = new Uint8Array(_finalBuf);
+const _hmacOutBuf = new ArrayBuffer(64);
+const _hmacOutU8 = new Uint8Array(_hmacOutBuf);
+
+let _scratchMdCtx: object | null = null;
+let _scratchCipherCtx: object | null = null;
+
+function _acquireMdCtx(lib: CryptoLibrary): object {
+  if (_scratchMdCtx === null) {
+    const ctx = lib.symbols.EVP_MD_CTX_new();
+    if (ctx === null) throw new Error('EVP_MD_CTX_new failed');
+    _scratchMdCtx = ctx;
+    return ctx;
+  }
+  return _scratchMdCtx;
+}
+
+function _resetMdCtx(lib: CryptoLibrary, ctx: object): void {
+  clearErrorQueue();
+  if (lib.symbols.EVP_MD_CTX_reset(ctx) !== 1) {
+    _scratchMdCtx = null;
+    lib.symbols.EVP_MD_CTX_free(ctx);
+  }
+}
+
+function _acquireCipherCtx(lib: CryptoLibrary): object {
+  if (_scratchCipherCtx === null) {
+    const ctx = lib.symbols.EVP_CIPHER_CTX_new();
+    if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+    _scratchCipherCtx = ctx;
+    return ctx;
+  }
+  return _scratchCipherCtx;
+}
+
+function _resetCipherCtx(lib: CryptoLibrary, ctx: object): void {
+  if (lib.symbols.EVP_CIPHER_CTX_reset(ctx) !== 1) {
+    _scratchCipherCtx = null;
+    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+  }
+}
+
 /**
  * Compute a one-shot message digest (`sha-1`, `sha-256`, `sha-384`, `sha-512`).
  *
@@ -166,20 +227,19 @@ export function digest(algorithm: string, data: Uint8Array): Uint8Array {
   const normalized = _normalizeDigestAlgorithm(algorithm);
   const md = _getMd(normalized);
   const size = _digestSize[normalized];
-  const ctx = lib.symbols.EVP_MD_CTX_new();
-  if (ctx === null) throw new Error('EVP_MD_CTX_new failed');
+  const ctx = _acquireMdCtx(lib);
   try {
     let rc = lib.symbols.EVP_DigestInit_ex(ctx, md, null);
     if (rc !== 1) throw new Error('EVP_DigestInit_ex failed: ' + getErrorString());
     rc = lib.symbols.EVP_DigestUpdate(ctx, data, data.byteLength);
     if (rc !== 1) throw new Error('EVP_DigestUpdate failed');
     const outBuf = new ArrayBuffer(size);
-    const outlenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_DigestFinal_ex(ctx, outBuf, outlenBuf);
+    rc = lib.symbols.EVP_DigestFinal_ex(ctx, outBuf, _outlenBuf);
     if (rc !== 1) throw new Error('EVP_DigestFinal_ex failed');
     return new Uint8Array(outBuf);
-  } finally {
-    lib.symbols.EVP_MD_CTX_free(ctx);
+  } catch (err) {
+    _resetMdCtx(lib, ctx);
+    throw err;
   }
 }
 
@@ -231,8 +291,7 @@ export class IncrementalDigest {
     const ctx = this.#ctx;
     if (ctx === null) throw new Error('IncrementalDigest: already finalized');
     const outBuf = new ArrayBuffer(this.#size);
-    const outlenBuf = new ArrayBuffer(4);
-    const rc = this.#lib.symbols.EVP_DigestFinal_ex(ctx, outBuf, outlenBuf);
+    const rc = this.#lib.symbols.EVP_DigestFinal_ex(ctx, outBuf, _outlenBuf);
     this.close();
     if (rc !== 1) throw new Error('EVP_DigestFinal_ex failed');
     return new Uint8Array(outBuf);
@@ -271,8 +330,6 @@ export function hmac(
 ): Uint8Array {
   const lib = requireCrypto();
   const md = _getMd(_normalizeDigestAlgorithm(algorithm));
-  const outBuf = new ArrayBuffer(64);
-  const outlenBuf = new ArrayBuffer(4);
   const keyArr = key instanceof Uint8Array ? key : new Uint8Array(key);
   const dataArr = data instanceof Uint8Array ? data : new Uint8Array(data);
   const result = lib.symbols.HMAC(
@@ -281,12 +338,12 @@ export function hmac(
     keyArr.byteLength,
     dataArr,
     dataArr.byteLength,
-    outBuf,
-    outlenBuf,
+    _hmacOutBuf,
+    _outlenBuf,
   );
   if (result === null) throw new Error('HMAC failed: ' + getErrorString());
-  const len = new DataView(outlenBuf).getUint32(0, true);
-  return new Uint8Array(new Uint8Array(outBuf, 0, len));
+  const len = _outlenView.getUint32(0, true);
+  return _hmacOutU8.slice(0, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,30 +354,46 @@ const _GCM_GET_TAG = 16;
 const _GCM_SET_TAG = 17;
 const _EVP_CIPHER_CTX_FLAG_WRAP_ALLOW = 1;
 
+const _cipherCache: Partial<Record<CipherAlgorithm, object>> = {};
+
 function _cipherForAlgorithm(algorithm: CipherAlgorithm): object {
+  const cached = _cipherCache[algorithm];
+  if (cached !== undefined) return cached;
   const lib = requireCrypto();
+  let cipher: object;
   switch (algorithm) {
     case 'aes-128-gcm':
-      return lib.symbols.EVP_aes_128_gcm();
+      cipher = lib.symbols.EVP_aes_128_gcm();
+      break;
     case 'aes-192-gcm':
-      return lib.symbols.EVP_aes_192_gcm();
+      cipher = lib.symbols.EVP_aes_192_gcm();
+      break;
     case 'aes-256-gcm':
-      return lib.symbols.EVP_aes_256_gcm();
+      cipher = lib.symbols.EVP_aes_256_gcm();
+      break;
     case 'aes-128-cbc':
-      return lib.symbols.EVP_aes_128_cbc();
+      cipher = lib.symbols.EVP_aes_128_cbc();
+      break;
     case 'aes-192-cbc':
-      return lib.symbols.EVP_aes_192_cbc();
+      cipher = lib.symbols.EVP_aes_192_cbc();
+      break;
     case 'aes-256-cbc':
-      return lib.symbols.EVP_aes_256_cbc();
+      cipher = lib.symbols.EVP_aes_256_cbc();
+      break;
     case 'aes-128-ctr':
-      return lib.symbols.EVP_aes_128_ctr();
+      cipher = lib.symbols.EVP_aes_128_ctr();
+      break;
     case 'aes-192-ctr':
-      return lib.symbols.EVP_aes_192_ctr();
+      cipher = lib.symbols.EVP_aes_192_ctr();
+      break;
     case 'aes-256-ctr':
-      return lib.symbols.EVP_aes_256_ctr();
+      cipher = lib.symbols.EVP_aes_256_ctr();
+      break;
     default:
       throw new Error('Unsupported cipher: ' + algorithm);
   }
+  _cipherCache[algorithm] = cipher;
+  return cipher;
 }
 
 function _isGCM(algorithm: string): boolean {
@@ -339,10 +412,8 @@ function _encryptGCM(
   aad: Uint8Array | null,
 ): CipherResult {
   const lib = requireCrypto();
-  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
-  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  const ctx = _acquireCipherCtx(lib);
   try {
-    const outlenBuf = new ArrayBuffer(4);
     let rc = lib.symbols.EVP_EncryptInit_ex(ctx, cipher, null, null, null);
     if (rc !== 1) throw new Error('EVP_EncryptInit_ex failed: ' + getErrorString());
     rc = lib.symbols.EVP_CIPHER_CTX_ctrl(ctx, _GCM_SET_IVLEN, iv.byteLength, null);
@@ -350,30 +421,33 @@ function _encryptGCM(
     rc = lib.symbols.EVP_EncryptInit_ex(ctx, null, null, key, iv);
     if (rc !== 1) throw new Error('EVP_EncryptInit_ex(key+iv) failed');
     if (aad && aad.byteLength > 0) {
-      rc = lib.symbols.EVP_EncryptUpdate(ctx, null, outlenBuf, aad, aad.byteLength);
+      rc = lib.symbols.EVP_EncryptUpdate(ctx, null, _outlenBuf, aad, aad.byteLength);
       if (rc !== 1) throw new Error('EVP_EncryptUpdate(AAD) failed');
     }
-    const updateBuf = new ArrayBuffer(plaintext.byteLength + 16);
-    rc = lib.symbols.EVP_EncryptUpdate(ctx, updateBuf, outlenBuf, plaintext, plaintext.byteLength);
+    const outBuf = new ArrayBuffer(plaintext.byteLength);
+    rc = lib.symbols.EVP_EncryptUpdate(ctx, outBuf, _outlenBuf, plaintext, plaintext.byteLength);
     if (rc !== 1) throw new Error('EVP_EncryptUpdate failed');
-    const updateLen = new DataView(outlenBuf).getInt32(0, true);
-    const finalBuf = new ArrayBuffer(32);
-    const finalLenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    const updateLen = _outlenView.getInt32(0, true);
+    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, _finalBuf, _finalLenBuf);
     if (rc !== 1) throw new Error('EVP_EncryptFinal_ex failed');
-    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const finalLen = _finalLenView.getInt32(0, true);
     const tagBuf = new ArrayBuffer(16);
     rc = lib.symbols.EVP_CIPHER_CTX_ctrl(ctx, _GCM_GET_TAG, 16, tagBuf);
     if (rc !== 1) throw new Error('EVP_CIPHER_CTX_ctrl(GET_TAG) failed');
-    const ciphertext = new Uint8Array(updateLen + finalLen);
-    ciphertext.set(new Uint8Array(updateBuf, 0, updateLen));
-    if (finalLen > 0) ciphertext.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    let ciphertext: Uint8Array;
+    if (finalLen === 0 && updateLen === plaintext.byteLength) {
+      ciphertext = new Uint8Array(outBuf);
+    } else {
+      ciphertext = new Uint8Array(updateLen + finalLen);
+      ciphertext.set(new Uint8Array(outBuf, 0, updateLen));
+      if (finalLen > 0) ciphertext.set(_finalU8.subarray(0, finalLen), updateLen);
+    }
     return {
       ciphertext,
       tag: new Uint8Array(tagBuf),
     };
   } finally {
-    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+    _resetCipherCtx(lib, ctx);
   }
 }
 
@@ -384,30 +458,25 @@ function _encryptCBC(
   plaintext: Uint8Array,
 ): CipherResult {
   const lib = requireCrypto();
-  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
-  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  const ctx = _acquireCipherCtx(lib);
   try {
-    const outlenBuf = new ArrayBuffer(4);
     let rc = lib.symbols.EVP_EncryptInit_ex(ctx, cipher, null, key, iv);
     if (rc !== 1) throw new Error('EVP_EncryptInit_ex failed: ' + getErrorString());
-    const updateBuf = new ArrayBuffer(plaintext.byteLength + 16);
-    rc = lib.symbols.EVP_EncryptUpdate(ctx, updateBuf, outlenBuf, plaintext, plaintext.byteLength);
+    const paddedLen = ((plaintext.byteLength >>> 4) + 1) << 4;
+    const out = new Uint8Array(paddedLen);
+    rc = lib.symbols.EVP_EncryptUpdate(ctx, out, _outlenBuf, plaintext, plaintext.byteLength);
     if (rc !== 1) throw new Error('EVP_EncryptUpdate failed');
-    const updateLen = new DataView(outlenBuf).getInt32(0, true);
-    const finalBuf = new ArrayBuffer(32);
-    const finalLenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    const updateLen = _outlenView.getInt32(0, true);
+    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, out.subarray(updateLen), _finalLenBuf);
     if (rc !== 1) throw new Error('EVP_EncryptFinal_ex failed');
-    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
-    const ciphertext = new Uint8Array(updateLen + finalLen);
-    ciphertext.set(new Uint8Array(updateBuf, 0, updateLen));
-    if (finalLen > 0) ciphertext.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    const finalLen = _finalLenView.getInt32(0, true);
+    const totalLen = updateLen + finalLen;
     return {
-      ciphertext,
+      ciphertext: totalLen === paddedLen ? out : out.slice(0, totalLen),
       tag: null,
     };
   } finally {
-    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+    _resetCipherCtx(lib, ctx);
   }
 }
 
@@ -420,45 +489,39 @@ function _decryptGCM(
   aad: Uint8Array | null,
 ): Uint8Array {
   const lib = requireCrypto();
-  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
-  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  const ctx = _acquireCipherCtx(lib);
   try {
-    const outlenBuf = new ArrayBuffer(4);
     let rc = lib.symbols.EVP_DecryptInit_ex(ctx, cipher, null, null, null);
     if (rc !== 1) throw new Error('EVP_DecryptInit_ex failed: ' + getErrorString());
     rc = lib.symbols.EVP_CIPHER_CTX_ctrl(ctx, _GCM_SET_IVLEN, iv.byteLength, null);
     if (rc !== 1) throw new Error('EVP_CIPHER_CTX_ctrl(SET_IVLEN) failed');
     rc = lib.symbols.EVP_DecryptInit_ex(ctx, null, null, key, iv);
     if (rc !== 1) throw new Error('EVP_DecryptInit_ex(key+iv) failed');
-    const tagBuf = new ArrayBuffer(tag.byteLength);
-    new Uint8Array(tagBuf).set(tag);
-    rc = lib.symbols.EVP_CIPHER_CTX_ctrl(ctx, _GCM_SET_TAG, tag.byteLength, tagBuf);
+    rc = lib.symbols.EVP_CIPHER_CTX_ctrl(ctx, _GCM_SET_TAG, tag.byteLength, tag);
     if (rc !== 1) throw new Error('EVP_CIPHER_CTX_ctrl(SET_TAG) failed');
     if (aad && aad.byteLength > 0) {
-      rc = lib.symbols.EVP_DecryptUpdate(ctx, null, outlenBuf, aad, aad.byteLength);
+      rc = lib.symbols.EVP_DecryptUpdate(ctx, null, _outlenBuf, aad, aad.byteLength);
       if (rc !== 1) throw new Error('EVP_DecryptUpdate(AAD) failed');
     }
-    const updateBuf = new ArrayBuffer(ciphertext.byteLength);
-    rc = lib.symbols.EVP_DecryptUpdate(
-      ctx,
-      updateBuf,
-      outlenBuf,
-      ciphertext,
-      ciphertext.byteLength,
-    );
+    const outBuf = new ArrayBuffer(ciphertext.byteLength);
+    rc = lib.symbols.EVP_DecryptUpdate(ctx, outBuf, _outlenBuf, ciphertext, ciphertext.byteLength);
     if (rc !== 1) throw new Error('EVP_DecryptUpdate failed');
-    const updateLen = new DataView(outlenBuf).getInt32(0, true);
-    const finalBuf = new ArrayBuffer(32);
-    const finalLenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_DecryptFinal_ex(ctx, finalBuf, finalLenBuf);
-    if (rc !== 1) throw new Error('AES-GCM decryption failed: authentication tag mismatch');
-    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const updateLen = _outlenView.getInt32(0, true);
+    rc = lib.symbols.EVP_DecryptFinal_ex(ctx, _finalBuf, _finalLenBuf);
+    if (rc !== 1) {
+      clearErrorQueue();
+      throw new Error('AES-GCM decryption failed: authentication tag mismatch');
+    }
+    const finalLen = _finalLenView.getInt32(0, true);
+    if (finalLen === 0 && updateLen === ciphertext.byteLength) {
+      return new Uint8Array(outBuf);
+    }
     const plaintext = new Uint8Array(updateLen + finalLen);
-    plaintext.set(new Uint8Array(updateBuf, 0, updateLen));
-    if (finalLen > 0) plaintext.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    plaintext.set(new Uint8Array(outBuf, 0, updateLen));
+    if (finalLen > 0) plaintext.set(_finalU8.subarray(0, finalLen), updateLen);
     return plaintext;
   } finally {
-    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+    _resetCipherCtx(lib, ctx);
   }
 }
 
@@ -469,69 +532,67 @@ function _decryptCBC(
   ciphertext: Uint8Array,
 ): Uint8Array {
   const lib = requireCrypto();
-  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
-  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  const ctx = _acquireCipherCtx(lib);
   try {
-    const outlenBuf = new ArrayBuffer(4);
     let rc = lib.symbols.EVP_DecryptInit_ex(ctx, cipher, null, key, iv);
     if (rc !== 1) throw new Error('EVP_DecryptInit_ex failed: ' + getErrorString());
-    const updateBuf = new ArrayBuffer(ciphertext.byteLength);
-    rc = lib.symbols.EVP_DecryptUpdate(
-      ctx,
-      updateBuf,
-      outlenBuf,
-      ciphertext,
-      ciphertext.byteLength,
-    );
+    const out = new Uint8Array(ciphertext.byteLength);
+    rc = lib.symbols.EVP_DecryptUpdate(ctx, out, _outlenBuf, ciphertext, ciphertext.byteLength);
     if (rc !== 1) throw new Error('EVP_DecryptUpdate failed');
-    const updateLen = new DataView(outlenBuf).getInt32(0, true);
-    const finalBuf = new ArrayBuffer(32);
-    const finalLenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_DecryptFinal_ex(ctx, finalBuf, finalLenBuf);
-    if (rc !== 1) throw new Error('EVP_DecryptFinal_ex failed (bad padding or wrong key?)');
-    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
-    const plaintext = new Uint8Array(updateLen + finalLen);
-    plaintext.set(new Uint8Array(updateBuf, 0, updateLen));
-    if (finalLen > 0) plaintext.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
-    return plaintext;
+    const updateLen = _outlenView.getInt32(0, true);
+    rc = lib.symbols.EVP_DecryptFinal_ex(ctx, _finalBuf, _finalLenBuf);
+    if (rc !== 1) {
+      clearErrorQueue();
+      throw new Error('EVP_DecryptFinal_ex failed (bad padding or wrong key?)');
+    }
+    const finalLen = _finalLenView.getInt32(0, true);
+    const totalLen = updateLen + finalLen;
+    if (finalLen > 0) out.set(_finalU8.subarray(0, finalLen), updateLen);
+    return totalLen === ciphertext.byteLength ? out : out.slice(0, totalLen);
   } finally {
-    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+    _resetCipherCtx(lib, ctx);
   }
 }
 
 function _cryptCTR(cipher: object, key: Uint8Array, iv: Uint8Array, input: Uint8Array): Uint8Array {
   if (input.byteLength === 0) return new Uint8Array(0);
   const lib = requireCrypto();
-  const ctx = lib.symbols.EVP_CIPHER_CTX_new();
-  if (ctx === null) throw new Error('EVP_CIPHER_CTX_new failed');
+  const ctx = _acquireCipherCtx(lib);
   try {
-    const outlenBuf = new ArrayBuffer(4);
     let rc = lib.symbols.EVP_EncryptInit_ex(ctx, cipher, null, key, iv);
     if (rc !== 1) throw new Error('EVP_EncryptInit_ex(CTR) failed: ' + getErrorString());
-    const updateBuf = new ArrayBuffer(input.byteLength + 16);
-    rc = lib.symbols.EVP_EncryptUpdate(ctx, updateBuf, outlenBuf, input, input.byteLength);
+    const outBuf = new ArrayBuffer(input.byteLength);
+    rc = lib.symbols.EVP_EncryptUpdate(ctx, outBuf, _outlenBuf, input, input.byteLength);
     if (rc !== 1) throw new Error('EVP_EncryptUpdate(CTR) failed: ' + getErrorString());
-    const updateLen = new DataView(outlenBuf).getInt32(0, true);
-    const finalBuf = new ArrayBuffer(32);
-    const finalLenBuf = new ArrayBuffer(4);
-    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, finalBuf, finalLenBuf);
+    const updateLen = _outlenView.getInt32(0, true);
+    rc = lib.symbols.EVP_EncryptFinal_ex(ctx, _finalBuf, _finalLenBuf);
     if (rc !== 1) throw new Error('EVP_EncryptFinal_ex(CTR) failed: ' + getErrorString());
-    const finalLen = new DataView(finalLenBuf).getInt32(0, true);
+    const finalLen = _finalLenView.getInt32(0, true);
+    if (finalLen === 0 && updateLen === input.byteLength) {
+      return new Uint8Array(outBuf);
+    }
     const out = new Uint8Array(updateLen + finalLen);
-    out.set(new Uint8Array(updateBuf, 0, updateLen));
-    if (finalLen > 0) out.set(new Uint8Array(finalBuf, 0, finalLen), updateLen);
+    out.set(new Uint8Array(outBuf, 0, updateLen));
+    if (finalLen > 0) out.set(_finalU8.subarray(0, finalLen), updateLen);
     return out;
   } finally {
-    lib.symbols.EVP_CIPHER_CTX_free(ctx);
+    _resetCipherCtx(lib, ctx);
   }
 }
 
+const _wrapCipherCache: Partial<Record<number, object>> = {};
+
 function _aesWrapCipher(keyBytes: number): object {
+  const cached = _wrapCipherCache[keyBytes];
+  if (cached !== undefined) return cached;
   const lib = requireCrypto();
-  if (keyBytes === 16) return lib.symbols.EVP_aes_128_wrap();
-  if (keyBytes === 24) return lib.symbols.EVP_aes_192_wrap();
-  if (keyBytes === 32) return lib.symbols.EVP_aes_256_wrap();
-  throw new Error(`Invalid AES-KW key length: expected 16, 24, or 32 bytes, got ${keyBytes}`);
+  let cipher: object;
+  if (keyBytes === 16) cipher = lib.symbols.EVP_aes_128_wrap();
+  else if (keyBytes === 24) cipher = lib.symbols.EVP_aes_192_wrap();
+  else if (keyBytes === 32) cipher = lib.symbols.EVP_aes_256_wrap();
+  else throw new Error(`Invalid AES-KW key length: expected 16, 24, or 32 bytes, got ${keyBytes}`);
+  _wrapCipherCache[keyBytes] = cipher;
+  return cipher;
 }
 
 /**

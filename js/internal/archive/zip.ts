@@ -11,7 +11,6 @@
  *
  * @internal
  */
-import { concatBytes } from 'fino:bytes';
 import { crc32 } from 'fino:bytes/checksum';
 import { compress, decompress } from 'fino:compress';
 import { normalizedArchivePath } from './extract.ts';
@@ -389,11 +388,15 @@ export class ZipCodec {
     return entries;
   }
 
-  /** Serialize entries into a complete ZIP archive byte buffer. */
+  /** Serialize entries into a complete ZIP archive byte buffer in a single output allocation. */
   async serialize(entries: LoadedArchiveEntry[]): Promise<Uint8Array> {
-    const localParts: Uint8Array[] = [];
-    const centralParts: Uint8Array[] = [];
+    const prepared: Array<{
+      local: Uint8Array;
+      compressed: Uint8Array;
+      central: Uint8Array;
+    }> = [];
     let localOffset = 0;
+    let centralSize = 0;
     for (const entry of entries) {
       const bytes =
         entry.kind === 'directory'
@@ -418,13 +421,30 @@ export class ZipCodec {
           ? (entry.mode ?? DEFAULT_DIR_MODE)
           : (entry.mode ?? DEFAULT_MODE);
       const local = zipLocalHeader(record);
-      localParts.push(local, compressed);
-      centralParts.push(zipCentralHeader(record, mode, localOffset));
+      const central = zipCentralHeader(record, mode, localOffset);
+      prepared.push({ local, compressed, central });
       localOffset += local.byteLength + compressed.byteLength;
+      centralSize += central.byteLength;
     }
-    const centralDirectory = concatBytes(centralParts);
-    const eocd = zipEndRecord(entries.length, centralDirectory.byteLength, localOffset);
-    return concatBytes([...localParts, centralDirectory, eocd]);
+    const eocd = zipEndRecord(entries.length, centralSize, localOffset);
+    const out = new Uint8Array(localOffset + centralSize + eocd.byteLength);
+    let pos = 0;
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i]!;
+      out.set(item.local, pos);
+      pos += item.local.byteLength;
+      if (item.compressed.byteLength > 0) {
+        out.set(item.compressed, pos);
+        pos += item.compressed.byteLength;
+      }
+    }
+    for (let i = 0; i < prepared.length; i++) {
+      const central = prepared[i]!.central;
+      out.set(central, pos);
+      pos += central.byteLength;
+    }
+    out.set(eocd, pos);
+    return out;
   }
 
   /** Encode a local header for streaming ZIP writers. */

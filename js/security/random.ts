@@ -19,7 +19,7 @@
  * const shard = randomInt(0, 16);
  * ```
  */
-import { randBytes } from '../internal/openssl.ts';
+import { pooledRandomBytes, pooledRandomUint32 } from 'internal:security/random-pool';
 import { base64urlEncode } from '../internal/security/encoding.ts';
 /**
  * Return cryptographically secure random bytes from the runtime OpenSSL backend.
@@ -38,9 +38,7 @@ import { base64urlEncode } from '../internal/security/encoding.ts';
 export function randomBytes(length: number): Uint8Array {
   if (!Number.isSafeInteger(length) || length < 0)
     throw new RangeError('length must be a non-negative integer');
-  const buf = new ArrayBuffer(length);
-  randBytes(buf, length);
-  return new Uint8Array(buf);
+  return pooledRandomBytes(length);
 }
 /**
  * Return cryptographically secure random bytes encoded as unpadded base64url.
@@ -94,11 +92,8 @@ export function randomInt(min: number, max: number): number {
   const range = max - min;
   if (range > 4294967295) throw new RangeError('range must be <= 2^32 - 1');
   const limit = Math.floor(4294967296 / range) * range;
-  const buf = new ArrayBuffer(4);
-  const view = new DataView(buf);
   while (true) {
-    randBytes(buf, 4);
-    const value = view.getUint32(0, false);
+    const value = pooledRandomUint32();
     if (value < limit) return min + (value % range);
   }
 }

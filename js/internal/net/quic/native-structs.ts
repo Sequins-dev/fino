@@ -73,6 +73,7 @@ import {
   socket,
   type DatagramRecvBatch,
 } from '../../../net/socket.ts';
+import { createDatagramSendBatch, type DatagramSendBatch } from '../raw-socket.ts';
 import { randBytes } from '../../openssl/crypto.ts';
 import {
   ADDR_ADDR,
@@ -369,6 +370,7 @@ export class RealQuicDatagramTransport implements QuicDatagramTransport {
   #recvBatch: DatagramRecvBatch | null = null;
   #recvBatchPackets = 0;
   #recvBatchBytes = 0;
+  #sendBatch: DatagramSendBatch | null | undefined = undefined;
   constructor(fd: number, address: QuicAddress, ecn = false) {
     this.#fd = fd;
     this.#ecn = ecn;
@@ -513,7 +515,13 @@ export class RealQuicDatagramTransport implements QuicDatagramTransport {
     errno: number | null;
   } {
     if (this.#closed) return { sent: 0, errno: EAGAIN };
-    const batchResult = sendmmsgBatch(this.#fd, packets);
+    if (this.#sendBatch === undefined) {
+      this.#sendBatch = createDatagramSendBatch(64);
+    }
+    const batchResult =
+      this.#sendBatch !== null
+        ? this.#sendBatch.send(this.#fd, packets)
+        : sendmmsgBatch(this.#fd, packets);
     if (batchResult !== null) return batchResult;
     let sent = 0;
     for (const packet of packets) {

@@ -244,14 +244,16 @@ function _fetchBaseLocation(): string | undefined {
   return String(location);
 }
 
-function _normalizeFetchUrl(input: string): string {
+function _normalizeFetchUrl(input: string): { url: string; parsed: URL } {
   try {
-    new URL(input);
-    return input;
+    return { url: input, parsed: new URL(input) };
   } catch {
     const base = _fetchBaseLocation();
     try {
-      if (base !== undefined) return new URL(input, base).href;
+      if (base !== undefined) {
+        const parsed = new URL(input, base);
+        return { url: parsed.href, parsed };
+      }
     } catch {}
     throw new TypeError(`Invalid URL: ${input}`);
   }
@@ -464,6 +466,7 @@ function _validateDuplex(init: FetchInit): void {
  */
 export async function fetch(input: string | URL | Request, init?: FetchInit): Promise<Response> {
   let baseUrl: string;
+  let parsedBaseUrl: URL | null = null;
   let baseMethod: string;
   let baseHeaders: Headers;
   let baseBody: unknown;
@@ -486,7 +489,14 @@ export async function fetch(input: string | URL | Request, init?: FetchInit): Pr
       init && init.body !== undefined ? init.body : inputRequest.hasBody ? inputRequest.body : null;
     if (init?.body === undefined && inputRequest.hasBody) inputRequest._markBodyUsed();
   } else {
-    baseUrl = _normalizeFetchUrl(String(input));
+    if (input instanceof URL) {
+      parsedBaseUrl = input;
+      baseUrl = input.href;
+    } else {
+      const normalized = _normalizeFetchUrl(String(input));
+      parsedBaseUrl = normalized.parsed;
+      baseUrl = normalized.url;
+    }
     baseMethod = 'GET';
     baseHeaders = new Headers();
     baseBody = null;
@@ -549,7 +559,8 @@ export async function fetch(input: string | URL | Request, init?: FetchInit): Pr
   }
   if (signal?.aborted) throw signal.reason;
 
-  const parsedProtocol = new URL(baseUrl).protocol;
+  const parsedUrl = parsedBaseUrl ?? new URL(baseUrl);
+  const parsedProtocol = parsedUrl.protocol;
   if (parsedProtocol === 'data:') {
     return _fetchDataURL(baseUrl, baseMethod);
   }
@@ -557,10 +568,11 @@ export async function fetch(input: string | URL | Request, init?: FetchInit): Pr
     return _fetchBlobURL(baseUrl, baseMethod, baseHeaders, baseBlobUrlObject);
   }
 
-  const computedReferer = computeReferrerHeader(referrer, referrerPolicy || undefined, baseUrl);
+  const computedReferer = computeReferrerHeader(referrer, referrerPolicy || undefined, parsedUrl);
 
   return defaultHttpTransport.send({
     url: baseUrl,
+    parsedUrl,
     method: baseMethod,
     headers: baseHeaders,
     body: baseBody,

@@ -42,7 +42,7 @@
  */
 import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import { AbstractCompressionTransform, concat, type ByteInput } from './common.ts';
+import { AbstractCompressionTransform, concat, toU8, type ByteInput } from './common.ts';
 /**
  * Options accepted by the LZ4 backend.
  *
@@ -83,6 +83,14 @@ const lz4Symbols = {
   },
   LZ4F_compressBound: {
     parameters: ['usize', 'pointer'],
+    result: 'usize',
+  },
+  LZ4F_compressFrameBound: {
+    parameters: ['usize', 'pointer'],
+    result: 'usize',
+  },
+  LZ4F_compressFrame: {
+    parameters: ['buffer', 'usize', 'buffer', 'usize', 'pointer'],
     result: 'usize',
   },
   LZ4F_createCompressionContext: {
@@ -183,15 +191,19 @@ function check(lib: Lz4Library, code: bigint, op: string): bigint {
  *
  * @internal
  */
-export function lz4Compress(data: ByteInput, opts?: Lz4CompressionOptions): Uint8Array {
-  // LZ4F_compressFrame with NULL prefs uses default (level 0) settings; route
-  // through the streaming compressor so the level option is honored and there
-  // is a single frame-construction path.
-  const compressor = new Lz4Compressor(opts);
-  const parts: Uint8Array[] = [];
-  for (const part of compressor.write(data)) parts.push(part);
-  for (const part of compressor.finish()) parts.push(part);
-  return concat(parts);
+export function lz4Compress(data: ByteInput, _opts?: Lz4CompressionOptions): Uint8Array {
+  const lib = requireLz4();
+  const u8 = toU8(data);
+  const bound = Number(lib.symbols.LZ4F_compressFrameBound(u8.byteLength, null));
+  const out = new Uint8Array(bound);
+  const written = Number(
+    check(
+      lib,
+      BigInt(lib.symbols.LZ4F_compressFrame(out, bound, u8, u8.byteLength, null)),
+      'LZ4F_compressFrame',
+    ),
+  );
+  return written === bound ? out : out.subarray(0, written).slice();
 }
 /**
  * Decompress a buffer containing one or more complete LZ4 frames.

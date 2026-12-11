@@ -1459,6 +1459,9 @@
       "internal:net/http/pool": [
         "./js/internal/net/http/pool.ts"
       ],
+      "internal:net/http/router": [
+        "./js/internal/net/http/router.ts"
+      ],
       "internal:net/http/security": [
         "./js/net/http/security.ts"
       ],
@@ -1803,6 +1806,9 @@
       ],
       "internal:security/jwt/jws": [
         "./js/internal/security/jwt/jws.ts"
+      ],
+      "internal:security/random-pool": [
+        "./js/internal/security/random-pool.ts"
       ],
       "internal:security/sandbox/cgroup": [
         "./js/internal/security/sandbox/cgroup.ts"
