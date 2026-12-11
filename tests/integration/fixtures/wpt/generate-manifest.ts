@@ -5,7 +5,12 @@ import { WPT_CATEGORIES } from './categories.ts';
 import { ensureWptCheckout, WPT_COMMIT } from './checkout.ts';
 import type { WptManifest, WptManifestEntry, WptManifestSubtest } from './manifest.ts';
 const fs = new DiskFileSystem();
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 let root = '';
+async function readText(path: string): Promise<string> {
+  return decoder.decode(await fs.readFile(path));
+}
 const outPath = join(cwd(), 'tests/integration/fixtures/wpt/manifest.generated.ts').toString();
 function classify(path: string): string {
   if (path.endsWith('.any.js')) return '.any.js';
@@ -140,7 +145,10 @@ function usesOnlyLocalFetchFixtures(path: string): boolean {
     path.startsWith('urlpattern/') ||
     path === 'url/url-constructor.any.js' ||
     path === 'url/url-origin.any.js' ||
-    path === 'url/url-setters.any.js'
+    path === 'url/url-setters.any.js' ||
+    path === 'url/IdnaTestV2.any.js' ||
+    path === 'url/IdnaTestV2-removed.any.js' ||
+    path === 'html/webappapis/atob/base64.any.js'
   );
 }
 const WEBCRYPTO_RUNNABLE_PATHS = new Set([
@@ -190,7 +198,8 @@ function needsWptServer(path: string, source: string): boolean {
     /['"`]\.\.\/resources\//.test(source) ||
     /\bfetch\s*\(\s*location\.href\b/.test(source) ||
     /\bnew\s+XMLHttpRequest\b/.test(source) ||
-    /\/fetch\/api\/resources\//.test(source)
+    /\/fetch\/api\/resources\//.test(source) ||
+    /\?pipe=sub\b/.test(source)
   );
 }
 function resolveMetaScriptPath(basePath: string, specifier: string): string {
@@ -229,6 +238,18 @@ function runnableStatus(
     return {
       runnable: false,
       reason: 'requires Worker test environment',
+    };
+  }
+  if (path === 'url/IdnaTestV2.any.js' || path === 'url/IdnaTestV2-removed.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires WHATWG URL UTS #46 IDNA conformance',
+    };
+  }
+  if (path === 'html/webappapis/structured-clone/structured-clone.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires HTML structuredClone conformance for full battery-of-tests cases',
     };
   }
   if (metaGlobals.length > 0 && metaGlobals.every((global) => global === 'window')) {
@@ -334,7 +355,7 @@ function runnableStatus(
       reason: 'requires WHATWG URL setter conformance for data-driven setter cases',
     };
   }
-  if (/\bcaches\b|\bCacheStorage\b|\bCache\b/.test(source)) {
+  if (/\b(?:caches|CacheStorage)\b|\bnew\s+Cache\b|\bCache\.prototype\b/.test(source)) {
     return {
       runnable: false,
       reason: 'requires Cache API globals, which Fino does not install',
@@ -425,13 +446,13 @@ async function main(): Promise<void> {
       const absolutePath = file.path.toString();
       const relPath = relative(root, absolutePath).toString();
       const type = classify(relPath);
-      const source = await fs.readFile(absolutePath);
+      const source = await readText(absolutePath);
       const meta = discoverMeta(source);
       let runnableSource = source;
       const missingScripts: string[] = [];
       for (const script of meta.scripts) {
         const scriptPath = resolveMetaScriptPath(absolutePath, script);
-        if (await exists(scriptPath)) runnableSource += '\n' + (await fs.readFile(scriptPath));
+        if (await exists(scriptPath)) runnableSource += '\n' + (await readText(scriptPath));
         else missingScripts.push(script);
       }
       const status = runnableStatus(relPath, type, runnableSource, missingScripts, meta.globals);
@@ -456,12 +477,14 @@ async function main(): Promise<void> {
   };
   await fs.writeFile(
     outPath,
-    [
-      "import type { WptManifest } from './manifest.ts';",
-      '',
-      'export const WPT_MANIFEST: WptManifest = ' + JSON.stringify(manifest, null, 2) + ';',
-      '',
-    ].join('\n'),
+    encoder.encode(
+      [
+        "import type { WptManifest } from './manifest.ts';",
+        '',
+        'export const WPT_MANIFEST: WptManifest = ' + JSON.stringify(manifest, null, 2) + ';',
+        '',
+      ].join('\n'),
+    ),
   );
   console.log(`wrote ${outPath} with ${entries.length} WPT entries`);
 }

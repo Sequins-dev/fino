@@ -64,20 +64,20 @@ export const WPT_CATEGORIES: WptCategory[] = [
     globals: ['self'],
   },
   {
-    path: 'html/dom/navigator',
+    path: 'html/webappapis/system-state-and-capabilities/the-navigator-object',
     globals: ['navigator'],
   },
   {
+    path: 'html/webappapis/structured-clone',
+    globals: ['structuredClone'],
+  },
+  {
+    path: 'html/webappapis/atob',
+    globals: ['atob', 'btoa'],
+  },
+  {
     path: 'webmessaging',
-    globals: ['MessageEvent', 'MessageChannel', 'MessagePort'],
-  },
-  {
-    path: 'html/webappapis/channel-messaging',
-    globals: ['MessageChannel', 'MessagePort'],
-  },
-  {
-    path: 'broadcastchannel',
-    globals: ['BroadcastChannel'],
+    globals: ['MessageEvent', 'MessageChannel', 'MessagePort', 'BroadcastChannel'],
   },
   {
     path: 'eventsource',

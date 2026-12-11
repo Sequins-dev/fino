@@ -294,7 +294,7 @@ describe('fino:validate', () => {
       'refinement rejects explicit invalid value',
     );
   });
-  it('documents ignored keywords outside the supported JSON Schema subset', (t) => {
+  it('ignores unknown keywords and formats while enforcing Draft 2020-12 keywords', (t) => {
     t.equal(
       safeParse(
         {
@@ -305,7 +305,7 @@ describe('fino:validate', () => {
         'a',
       ).success,
       false,
-      'supported keywords still apply',
+      'supported keywords still apply alongside unknown keywords',
     );
     t.equal(
       safeParse(
@@ -321,25 +321,28 @@ describe('fino:validate', () => {
     t.equal(
       safeParse(
         {
+          type: 'string',
+          format: 'x-custom-format',
+        },
+        'anything',
+      ).success,
+      true,
+      'unknown custom formats are ignored as annotations',
+    );
+    t.equal(
+      safeParse(
+        {
           $ref: '#/$defs/name',
           $defs: { name: { type: 'string' } },
         },
         42,
       ).success,
-      true,
-      '$ref and $defs are not resolved',
+      false,
+      '$ref and $defs are resolved and enforced',
     );
-    t.equal(
-      safeParse({ oneOf: [{ type: 'string' }] }, 42).success,
-      true,
-      'oneOf is not implemented',
-    );
-    t.equal(
-      safeParse({ allOf: [{ type: 'string' }] }, 42).success,
-      true,
-      'allOf is not implemented',
-    );
-    t.equal(safeParse({ not: { type: 'number' } }, 42).success, true, 'not is not implemented');
+    t.equal(safeParse({ oneOf: [{ type: 'string' }] }, 42).success, false, 'oneOf is enforced');
+    t.equal(safeParse({ allOf: [{ type: 'string' }] }, 42).success, false, 'allOf is enforced');
+    t.equal(safeParse({ not: { type: 'number' } }, 42).success, false, 'not is enforced');
     t.equal(
       safeParse(
         {
@@ -348,9 +351,99 @@ describe('fino:validate', () => {
         },
         'not-a-uuid',
       ).success,
-      true,
-      'unsupported formats are ignored',
+      false,
+      'uuid format is enforced',
     );
+    t.equal(
+      safeParse(
+        {
+          type: 'string',
+          format: 'uuid',
+        },
+        '550e8400-e29b-41d4-a716-446655440000',
+      ).success,
+      true,
+      'valid uuid passes',
+    );
+  });
+
+  it('supports boolean schemas at root and nested positions', (t) => {
+    t.equal(parse(true, 'anything'), 'anything', 'root true schema accepts string');
+    t.equal(parse(true, null), null, 'root true schema accepts null');
+    t.equal(safeParse(false, 'anything').success, false, 'root false schema rejects value');
+    t.throws(() => parse(false, 123), ValidationError, 'parse(false, ...) throws ValidationError');
+    const compiledTrue = compile(true);
+    const compiledFalse = compile(false);
+    t.equal(compiledTrue.safeParse({ a: 1 }).success, true, 'compiled true validator passes');
+    t.equal(compiledFalse.safeParse({ a: 1 }).success, false, 'compiled false validator fails');
+  });
+
+  it('handles $ref cycles, unresolvable pointers, and external refs safely', (t) => {
+    const linkedList = compile({
+      $defs: {
+        node: {
+          type: 'object',
+          properties: {
+            value: { type: 'integer' },
+            next: { $ref: '#/$defs/node' },
+          },
+          required: ['value'],
+          additionalProperties: false,
+        },
+      },
+      $ref: '#/$defs/node',
+    });
+    t.equal(
+      linkedList.safeParse({ value: 1, next: { value: 2, next: { value: 3 } } }).success,
+      true,
+      'recursive $ref validates nested linked list',
+    );
+    t.equal(
+      linkedList.safeParse({ value: 1, next: { value: 'bad' } }).success,
+      false,
+      'recursive $ref rejects invalid nested node',
+    );
+
+    const directCycle = compile({ $ref: '#' });
+    const directResult = directCycle.safeParse('x');
+    t.equal(directResult.success, false, 'direct zero-progress $ref cycle fails gracefully');
+    if (!directResult.success) {
+      t.equal(directResult.issues[0]?.keyword, '$ref', 'cyclic $ref reports $ref keyword');
+    }
+
+    const mutualCycle = compile({
+      $defs: {
+        a: { $ref: '#/$defs/b' },
+        b: { $ref: '#/$defs/a' },
+      },
+      $ref: '#/$defs/a',
+    });
+    t.equal(
+      mutualCycle.safeParse({}).success,
+      false,
+      'mutual zero-progress cycle fails gracefully',
+    );
+
+    t.throws(
+      () => compile({ $ref: '#/$defs/missing' }),
+      /Unresolvable \$ref/,
+      'unresolvable local JSON Pointer throws at compile time',
+    );
+    t.throws(
+      () => compile({ $ref: 'https://example.com/schema.json' }),
+      /Unsupported external \$ref/,
+      'external $ref throws at compile time',
+    );
+  });
+
+  it('skips user refinements when base type validation fails', (t) => {
+    const schema = v.string().refine((value) => value.startsWith('ok'), 'must start with ok');
+    const result = safeParse(schema, 123);
+    t.equal(result.success, false, 'wrong type fails cleanly without throwing TypeError');
+    if (!result.success) {
+      t.equal(result.issues.length, 1, 'only type issue is reported');
+      t.equal(result.issues[0]?.keyword, 'type', 'issue keyword is type');
+    }
   });
 });
 describe('fino:validate schema normalization and inference', () => {

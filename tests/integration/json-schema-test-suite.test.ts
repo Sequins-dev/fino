@@ -1,10 +1,10 @@
 /**
- * JSON Schema Test Suite subset for `fino:validate`.
+ * JSON Schema Draft 2020-12 Test Suite coverage for `fino:validate`.
  *
- * The fixture mirrors the upstream JSON Schema Test Suite shape, but only runs
- * the documented `fino:validate` subset. Unsupported keywords are registered
- * as skipped subtests with explicit out-of-scope reasons so TAP output remains
- * granular without implying full JSON Schema support.
+ * The fixture mirrors the upstream JSON Schema Test Suite shape and covers all
+ * supported Draft 2020-12 keywords, edge cases, and regression scenarios. Any
+ * explicitly out-of-scope keyword entries remain skipped with a documented
+ * reason so TAP output is granular and auditable.
  */
 import { describe, it } from 'fino:test/test';
 import { safeParse } from 'fino:validate';
