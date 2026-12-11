@@ -41,6 +41,7 @@ pub fn loader_hooks_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s
         "builtinSourceMap",
         "builtinAssets",
         "builtinDigest",
+        "loadBuiltinSync",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -65,6 +66,7 @@ fn loader_hooks_eval<'a>(
     crate::set_fn!(scope, module, "builtinSourceMap", builtin_source_map);
     crate::set_fn!(scope, module, "builtinAssets", builtin_assets);
     crate::set_fn!(scope, module, "builtinDigest", builtin_digest);
+    crate::set_fn!(scope, module, "loadBuiltinSync", load_builtin_sync);
     crate::set_fn!(
         scope,
         module,
@@ -330,6 +332,51 @@ fn builtin_digest(
 ) {
     let digest = v8::String::new(scope, BUILTIN_DIGEST).unwrap();
     rv.set(digest.into());
+}
+
+/// Synchronously load, instantiate, and evaluate a synchronous builtin module
+/// on behalf of `internal:loader`, returning its namespace object.
+///
+/// Lets `internal:loader` defer heavy transpiler builtins (`fino:format/mdx`,
+/// `fino:database/sql`) until a `.mdx` or `.sql` module is actually compiled.
+fn load_builtin_sync(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(spec) = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+    else {
+        return;
+    };
+    if !spec.starts_with("fino:") && !spec.starts_with("internal:") {
+        let _ = throw_none::<()>(
+            scope,
+            &format!("loadBuiltinSync: '{spec}' is not a builtin specifier"),
+        );
+        return;
+    }
+    let Some(module) = get_or_load_builtin(
+        scope,
+        &spec,
+        Some("internal:loader"),
+        ImportAuthority::Builtin,
+    ) else {
+        return;
+    };
+    if instantiate_and_evaluate(scope, module).is_none() {
+        return;
+    }
+    if module.is_graph_async() {
+        let _ = throw_none::<()>(
+            scope,
+            &format!("loadBuiltinSync: builtin '{spec}' uses top-level await"),
+        );
+        return;
+    }
+    rv.set(module.get_module_namespace());
 }
 
 fn string_pairs<'s>(

@@ -26,10 +26,19 @@ import {
   recordReadinessTrace,
   signalReactorOwner,
   takeSharedReadinessChanges,
-  releaseSharedReadinessFd,
-  type ReadinessChangeTuple,
+  releaseSharedReadinessFds,
   setReadinessHeartbeat,
 } from 'internal:scheduler-native';
+
+/**
+ * Scalars per readiness change in `takeSharedReadinessChanges`, matching the
+ * native layout: `ident`, `filter`, `flags`, `fflags`, `data`, `udata`,
+ * `cancelOwner` (`-1` if none), `controlBits`, `borrowedFd` (`-1` if none),
+ * `traceId`.
+ */
+const CHANGE_SLOTS = 10;
+const CONTROL_SCHEDULER_WAKE = 1;
+const CONTROL_SCHEDULER_POLL = 2;
 
 interface ReadinessChange {
   ident: number;
@@ -38,10 +47,10 @@ interface ReadinessChange {
   fflags: number;
   data: number;
   udata: number;
-  cancelOwner?: number;
-  schedulerWake?: boolean;
-  schedulerPoll?: boolean;
-  borrowedFd?: number;
+  cancelOwner: number | undefined;
+  schedulerWake: boolean;
+  schedulerPoll: boolean;
+  borrowedFd: number | undefined;
   traceId: number;
 }
 
@@ -49,35 +58,6 @@ interface Registration {
   owner: number;
   change: ReadinessChange;
   cancel(): void;
-}
-
-function decodeReadinessChange(tuple: ReadinessChangeTuple): ReadinessChange {
-  const [
-    ident,
-    filter,
-    flags,
-    fflags,
-    data,
-    udata,
-    cancelOwner,
-    schedulerWake,
-    schedulerPoll,
-    borrowedFd,
-    traceId,
-  ] = tuple;
-  return {
-    ident,
-    filter,
-    flags,
-    fflags,
-    data,
-    udata,
-    traceId,
-    ...(cancelOwner === null ? {} : { cancelOwner }),
-    ...(schedulerWake ? { schedulerWake } : {}),
-    ...(schedulerPoll ? { schedulerPoll } : {}),
-    ...(borrowedFd === null ? {} : { borrowedFd }),
-  };
 }
 
 /**
@@ -162,6 +142,7 @@ export class ProcessReadinessController {
   #registrations = new Map<string, Registration>();
   #running = false;
   #releases = new Set<number>();
+  #releaseBuf = new Int32Array(32);
   #releaseFd(change: ReadinessChange): void {
     const fd = change.borrowedFd;
     if (fd === undefined) return;
@@ -170,10 +151,16 @@ export class ProcessReadinessController {
     if (this.#releases.size === 1) queueMicrotask(() => this.#flushReleases());
   }
   #flushReleases(): void {
-    if (this.#releases.size === 0) return;
+    const size = this.#releases.size;
+    if (size === 0) return;
     loop.flush();
-    for (const fd of this.#releases) releaseSharedReadinessFd(fd);
+    if (size > this.#releaseBuf.length) {
+      this.#releaseBuf = new Int32Array(Math.max(size, this.#releaseBuf.length * 2));
+    }
+    let count = 0;
+    for (const fd of this.#releases) this.#releaseBuf[count++] = fd;
     this.#releases.clear();
+    releaseSharedReadinessFds(this.#releaseBuf, count);
   }
   constructor(readonly controlFd: number) {}
   #key(change: ReadinessChange): string {
@@ -424,8 +411,26 @@ export class ProcessReadinessController {
     };
   }
   #drainCommands(): void {
-    for (const tuple of takeSharedReadinessChanges()) {
-      this.#apply(decodeReadinessChange(tuple));
+    const batch = takeSharedReadinessChanges();
+    const count = batch.length / CHANGE_SLOTS;
+    for (let index = 0; index < count; index++) {
+      const base = index * CHANGE_SLOTS;
+      const cancelOwnerRaw = batch[base + 6]!;
+      const controlBits = batch[base + 7]!;
+      const borrowedFdRaw = batch[base + 8]!;
+      this.#apply({
+        ident: batch[base]!,
+        filter: batch[base + 1]!,
+        flags: batch[base + 2]!,
+        fflags: batch[base + 3]!,
+        data: batch[base + 4]!,
+        udata: batch[base + 5]!,
+        cancelOwner: cancelOwnerRaw >= 0 ? cancelOwnerRaw : undefined,
+        schedulerWake: (controlBits & CONTROL_SCHEDULER_WAKE) !== 0,
+        schedulerPoll: (controlBits & CONTROL_SCHEDULER_POLL) !== 0,
+        borrowedFd: borrowedFdRaw >= 0 ? borrowedFdRaw : undefined,
+        traceId: batch[base + 9]!,
+      });
     }
     // A scheduled realm cannot see this realm's loop, yet every one of its
     // readiness watches lives here. Publishing the count lets a stalled run

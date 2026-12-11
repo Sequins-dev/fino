@@ -3,7 +3,7 @@
 use std::{
     os::fd::RawFd,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -19,8 +19,9 @@ use super::{
         start_readiness_recorder, trace_readiness,
     },
     mailbox::{
-        COMPLETION_SLOTS, CONTROLLER_REGISTRATIONS, CONTROLLER_ROUTED, FRAMES_DRAINED, FRAMES_SENT,
-        ReadinessChange, ReadinessCompletion, SIGNALS_DROPPED, mailbox,
+        CHANGE_SLOTS, COMPLETION_SLOTS, CONTROL_SCHEDULER_POLL, CONTROL_SCHEDULER_WAKE,
+        CONTROLLER_REGISTRATIONS, CONTROLLER_ROUTED, FRAMES_DRAINED, FRAMES_SENT, ReadinessChange,
+        ReadinessCompletion, SIGNALS_DROPPED, dup_cloexec, mailbox,
     },
     next_handle, next_owner,
     pool::{
@@ -427,19 +428,7 @@ fn scheduled_realm_send(
         );
         return;
     };
-    let transfer_stores = if let Ok(values) = v8::Local::<v8::Array>::try_from(args.get(3)) {
-        let mut stores = Vec::new();
-        for index in 0..values.length() {
-            if let Some(value) = values.get_index(scope, index)
-                && let Some(bytes) = copy_uint8_array(scope, value)
-            {
-                stores.push(bytes);
-            }
-        }
-        stores
-    } else {
-        Vec::new()
-    };
+    let transfer_stores = crate::realm::bytes::copy_transfer_stores(scope, args.get(3));
     let transfer_ports = crate::realm::thread::extract_port_infos(scope, args.get(4));
     let Ok(sab_stores) = crate::realm::serializer::extract_sab_stores(scope, args.get(5)) else {
         return;
@@ -463,19 +452,44 @@ fn scheduled_realm_send(
     crate::fdutil::wake(realm.child_wake_write);
 }
 
-fn scheduled_realm_recv(
+fn scheduled_realm_send_direct(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
+    _rv: v8::ReturnValue,
 ) {
     let handle = handle_arg(scope, args.get(0));
+    let Some(message) = crate::realm::serializer::serialize_to_thread_message(
+        scope,
+        args.get(1),
+        args.get(2),
+        args.get(3),
+        args.get(4),
+        true,
+    ) else {
+        return;
+    };
     let realms = scheduled_realms().lock().unwrap();
     let Some(realm) = realms.get(&handle) else {
         v8util::throw_error(
             scope,
-            &format!("scheduledRealmRecv: invalid realm handle {handle}"),
+            &format!("scheduledRealmSendDirect: invalid realm handle {handle}"),
         );
         return;
+    };
+    FRAMES_SENT.fetch_add(1, Ordering::Relaxed);
+    let _ = realm.tx.send(message);
+    crate::fdutil::wake(realm.child_wake_write);
+}
+
+fn drain_scheduled_realm_messages(
+    scope: &mut v8::PinScope,
+    handle: u64,
+    caller: &str,
+) -> Option<Vec<crate::realm::thread::ThreadMessage>> {
+    let realms = scheduled_realms().lock().unwrap();
+    let Some(realm) = realms.get(&handle) else {
+        v8util::throw_error(scope, &format!("{caller}: invalid realm handle {handle}"));
+        return None;
     };
     // Clear the signal before draining the queue. A concurrent send after the
     // drain then leaves its wake byte behind instead of having it consumed
@@ -485,7 +499,32 @@ fn scheduled_realm_recv(
     while let Ok(message) = realm.rx.try_recv() {
         messages.push(message);
     }
+    Some(messages)
+}
+
+fn scheduled_realm_recv(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let handle = handle_arg(scope, args.get(0));
+    let Some(messages) = drain_scheduled_realm_messages(scope, handle, "scheduledRealmRecv") else {
+        return;
+    };
     rv.set(crate::realm::transit::build_message_array(scope, messages).into());
+}
+
+fn scheduled_realm_recv_decoded(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let handle = handle_arg(scope, args.get(0));
+    let Some(messages) = drain_scheduled_realm_messages(scope, handle, "scheduledRealmRecvDecoded")
+    else {
+        return;
+    };
+    rv.set(crate::realm::serializer::deserialize_message_array(scope, messages).into());
 }
 
 fn take_scheduled_realm_status(
@@ -865,10 +904,11 @@ fn register_process_readiness(
             change.udata,
         );
     }
-    let mut inner = mailbox().inner.lock().unwrap();
-    if change.flags & 1 != 0 && matches!(change.filter, -1 | -2 | -4) {
-        match inner.borrow_fd(change.ident as RawFd) {
-            Ok(fd) => change.borrowed_fd = Some(fd),
+    // Duplicate descriptor BEFORE acquiring the mailbox mutex so fcntl never
+    // runs under the global lock.
+    let owned_fd = if change.flags & 1 != 0 && matches!(change.filter, -1 | -2 | -4) {
+        match dup_cloexec(change.ident as RawFd) {
+            Ok(owned) => Some(owned),
             Err(error) => {
                 trace_readiness(
                     change.trace_id,
@@ -878,7 +918,6 @@ fn register_process_readiness(
                     change.filter,
                     change.udata,
                 );
-                drop(inner);
                 v8util::throw_error(
                     scope,
                     &format!("readiness descriptor {}: {error}", change.ident),
@@ -886,6 +925,12 @@ fn register_process_readiness(
                 return;
             }
         }
+    } else {
+        None
+    };
+    let mut inner = mailbox().inner.lock().unwrap();
+    if let Some(owned) = owned_fd {
+        change.borrowed_fd = Some(inner.track_borrowed_fd(owned));
     }
     rv.set(v8::Number::new(scope, change.trace_id as f64).into());
     inner.changes.push(change);
@@ -901,7 +946,8 @@ fn register_reactor_wake(
     let owner = args.get(0).uint32_value(scope).unwrap_or(0);
     let fd = args.get(1).int32_value(scope).unwrap_or(-1);
     // Retirement removes the owner before closing its wake pipe. Hold the
-    // same lock while borrowing it so fast-finishing Realms cannot race us.
+    // same lock while borrowing it so fast-finishing Realms cannot race us,
+    // while keeping fcntl outside the mailbox mutex.
     let owners = owner_pools().lock().unwrap();
     if !owners.contains_key(&owner) {
         return;
@@ -920,20 +966,33 @@ fn register_reactor_wake(
             owner as f64,
         );
     }
-    let mut inner = mailbox().inner.lock().unwrap();
-    match inner.borrow_fd(fd) {
-        Ok(fd) => change.borrowed_fd = Some(fd),
+    let owned = match dup_cloexec(fd) {
+        Ok(owned) => owned,
         Err(error) => {
-            drop(inner);
             drop(owners);
             v8util::throw_error(scope, &format!("reactor wake descriptor {fd}: {error}"));
             return;
         }
-    }
+    };
+    let mut inner = mailbox().inner.lock().unwrap();
+    change.borrowed_fd = Some(inner.track_borrowed_fd(owned));
     inner.changes.push(change);
     drop(inner);
     drop(owners);
     mailbox().notify();
+}
+
+/// Return a cached per-isolate empty `Float64Array` so idle drains perform zero
+/// heap or V8 allocations.
+fn empty_f64_array<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Float64Array> {
+    let state_rc = get_state(scope);
+    if let Some(existing) = state_rc.borrow().empty_f64_array.as_ref() {
+        return v8::Local::new(scope, existing);
+    }
+    let ab = v8::ArrayBuffer::new(scope, 0);
+    let array = v8::Float64Array::new(scope, ab, 0, 0).expect("empty Float64Array");
+    state_rc.borrow_mut().empty_f64_array = Some(v8::Global::new(scope, array));
+    array
 }
 
 fn take_readiness_changes(
@@ -943,8 +1002,15 @@ fn take_readiness_changes(
 ) {
     mailbox().drain_wake();
     let changes = std::mem::take(&mut mailbox().inner.lock().unwrap().changes);
-    let mut value_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(changes.len());
-    for change in changes {
+    if changes.is_empty() {
+        rv.set(empty_f64_array(scope).into());
+        return;
+    }
+    let slots = changes.len() * CHANGE_SLOTS;
+    let bytes = slots * std::mem::size_of::<f64>();
+    let store = v8::ArrayBuffer::new_backing_store(scope, bytes);
+    let target = store.data().unwrap().as_ptr() as *mut f64;
+    for (index, change) in changes.into_iter().enumerate() {
         trace_readiness(
             change.trace_id,
             (change.udata / 4294967296.0) as u32,
@@ -953,30 +1019,35 @@ fn take_readiness_changes(
             change.filter,
             change.udata,
         );
-        let tuple_elems: [v8::Local<v8::Value>; 11] = [
-            v8::Number::new(scope, change.ident).into(),
-            v8::Integer::new(scope, change.filter).into(),
-            v8::Integer::new_from_unsigned(scope, change.flags).into(),
-            v8::Integer::new_from_unsigned(scope, change.fflags).into(),
-            v8::Number::new(scope, change.data).into(),
-            v8::Number::new(scope, change.udata).into(),
-            change
-                .cancel_owner
-                .map(|value| v8::Integer::new_from_unsigned(scope, value).into())
-                .unwrap_or_else(|| v8::null(scope).into()),
-            v8::Boolean::new(scope, change.scheduler_wake).into(),
-            v8::Boolean::new(scope, change.scheduler_poll).into(),
-            change
-                .borrowed_fd
-                .map(|fd| v8::Integer::new(scope, fd).into())
-                .unwrap_or_else(|| v8::null(scope).into()),
-            v8::Number::new(scope, change.trace_id as f64).into(),
+        let control_bits = (u32::from(change.scheduler_wake) * CONTROL_SCHEDULER_WAKE)
+            | (u32::from(change.scheduler_poll) * CONTROL_SCHEDULER_POLL);
+        let row: [f64; CHANGE_SLOTS] = [
+            change.ident,
+            change.filter as f64,
+            change.flags as f64,
+            change.fflags as f64,
+            change.data,
+            change.udata,
+            change.cancel_owner.map_or(-1.0, |value| value as f64),
+            control_bits as f64,
+            change.borrowed_fd.map_or(-1.0, |fd| fd as f64),
+            change.trace_id as f64,
         ];
-        let tuple = v8::Array::new_with_elements(scope, &tuple_elems);
-        value_elems.push(tuple.into());
+        // SAFETY: `target` owns `slots` f64s and `index < changes.len()`, so
+        // each `CHANGE_SLOTS` write stays strictly within the allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                row.as_ptr(),
+                target.add(index * CHANGE_SLOTS),
+                CHANGE_SLOTS,
+            );
+        }
     }
-    let values = v8::Array::new_with_elements(scope, &value_elems);
-    rv.set(values.into());
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
+    match v8::Float64Array::new(scope, buffer, 0, slots) {
+        Some(array) => rv.set(array.into()),
+        None => rv.set(empty_f64_array(scope).into()),
+    }
 }
 
 fn release_readiness_fd(
@@ -985,7 +1056,51 @@ fn release_readiness_fd(
     _rv: v8::ReturnValue,
 ) {
     let fd = args.get(0).int32_value(scope).unwrap_or(-1);
-    mailbox().inner.lock().unwrap().borrowed_fds.remove(&fd);
+    let owned = mailbox().inner.lock().unwrap().borrowed_fds.remove(&fd);
+    // Drop (close(2)) outside the mailbox mutex.
+    drop(owned);
+}
+
+fn release_readiness_fds(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Ok(i32a) = v8::Local::<v8::Int32Array>::try_from(args.get(0)) else {
+        return;
+    };
+    let Some(ab) = i32a.buffer(scope) else {
+        return;
+    };
+    let total = i32a.length();
+    let count = if args.get(1).is_undefined() {
+        total
+    } else {
+        (args.get(1).uint32_value(scope).unwrap_or(0) as usize).min(total)
+    };
+    if count == 0 {
+        return;
+    }
+    let Some(ptr) = ab.data() else {
+        return;
+    };
+    let offset = i32a.byte_offset();
+    // SAFETY: `Int32Array` guarantees 4-byte alignment and valid bounds within
+    // the live ArrayBuffer for this scope.
+    let fds = unsafe {
+        std::slice::from_raw_parts((ptr.as_ptr() as *const u8).add(offset) as *const i32, count)
+    };
+    let mut removed = Vec::with_capacity(count);
+    {
+        let mut inner = mailbox().inner.lock().unwrap();
+        for &fd in fds {
+            if let Some(owned) = inner.borrowed_fds.remove(&fd) {
+                removed.push(owned);
+            }
+        }
+    }
+    // Drop (close(2)) all released descriptors outside the mailbox mutex.
+    drop(removed);
 }
 
 fn route_process_readiness(
@@ -1017,9 +1132,8 @@ fn route_process_readiness(
         .or_default()
         .push(completion);
     if args.get(8).boolean_value(scope) {
-        let owners = owner_pools().lock().unwrap();
-        if let Some(pool) = owners.get(&owner).and_then(Weak::upgrade) {
-            pool.signal(owner);
+        let pool = process_pool().lock().unwrap().clone();
+        if pool.is_some_and(|pool| pool.signal(owner)) {
             trace_readiness(
                 completion[7] as u64,
                 owner,
@@ -1045,7 +1159,7 @@ fn route_process_readiness(
 ///
 /// The batch is a single `Float64Array` of `COMPLETION_SLOTS` values per event,
 /// so a drain costs one allocation regardless of how many completions it
-/// carries, and no encoding at all.
+/// carries, and zero allocations when no events are queued.
 fn take_shared_loop_events(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -1059,6 +1173,10 @@ fn take_shared_loop_events(
         .events
         .remove(&owner)
         .unwrap_or_default();
+    if events.is_empty() {
+        rv.set(empty_f64_array(scope).into());
+        return;
+    }
     for event in &events {
         trace_readiness(
             event[7] as u64,
@@ -1072,24 +1190,22 @@ fn take_shared_loop_events(
     let slots = events.len() * COMPLETION_SLOTS;
     let bytes = slots * std::mem::size_of::<f64>();
     let store = v8::ArrayBuffer::new_backing_store(scope, bytes);
-    if bytes > 0 {
-        let target = store.data().unwrap().as_ptr() as *mut f64;
-        for (index, completion) in events.iter().enumerate() {
-            // SAFETY: `target` owns `slots` f64s and `index` stays within
-            // `events.len()`, so each write lands inside the allocation.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    completion.as_ptr(),
-                    target.add(index * COMPLETION_SLOTS),
-                    COMPLETION_SLOTS,
-                );
-            }
+    let target = store.data().unwrap().as_ptr() as *mut f64;
+    for (index, completion) in events.iter().enumerate() {
+        // SAFETY: `target` owns `slots` f64s and `index` stays within
+        // `events.len()`, so each write lands inside the allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                completion.as_ptr(),
+                target.add(index * COMPLETION_SLOTS),
+                COMPLETION_SLOTS,
+            );
         }
     }
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
     match v8::Float64Array::new(scope, buffer, 0, slots) {
         Some(array) => rv.set(array.into()),
-        None => rv.set(v8::null(scope).into()),
+        None => rv.set(empty_f64_array(scope).into()),
     }
 }
 
@@ -1109,7 +1225,9 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "createWorkload",
         "createScheduledRealm",
         "scheduledRealmSend",
+        "scheduledRealmSendDirect",
         "scheduledRealmRecv",
+        "scheduledRealmRecvDecoded",
         "takeScheduledRealmStatus",
         "closeScheduledRealm",
         "forceScheduledRealm",
@@ -1126,6 +1244,7 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "registerReactorWake",
         "takeSharedReadinessChanges",
         "releaseSharedReadinessFd",
+        "releaseSharedReadinessFds",
         "routeProcessReadiness",
         "takeSharedLoopEvents",
         "recordReadinessTrace",
@@ -1172,7 +1291,19 @@ fn eval_steps<'a>(
         create_scheduled_realm
     );
     crate::set_fn!(scope, module, "scheduledRealmSend", scheduled_realm_send);
+    crate::set_fn!(
+        scope,
+        module,
+        "scheduledRealmSendDirect",
+        scheduled_realm_send_direct
+    );
     crate::set_fn!(scope, module, "scheduledRealmRecv", scheduled_realm_recv);
+    crate::set_fn!(
+        scope,
+        module,
+        "scheduledRealmRecvDecoded",
+        scheduled_realm_recv_decoded
+    );
     crate::set_fn!(
         scope,
         module,
@@ -1218,6 +1349,12 @@ fn eval_steps<'a>(
         module,
         "releaseSharedReadinessFd",
         release_readiness_fd
+    );
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseSharedReadinessFds",
+        release_readiness_fds
     );
     crate::set_fn!(
         scope,

@@ -19,12 +19,19 @@ import {
   messageEnvelope,
   type Envelope,
 } from 'internal:realm/envelope';
-import { nativeSend, nativeRecv } from 'internal:thread-port';
-import { sandboxPortRecv, sandboxPortSend } from 'internal:realm-native';
+import { nativeSend, nativeSendDirect, nativeRecv, nativeRecvDecoded } from 'internal:thread-port';
+import {
+  sandboxPortRecv,
+  sandboxPortRecvDecoded,
+  sandboxPortSend,
+  sandboxPortSendDirect,
+} from 'internal:realm-native';
 import {
   closeScheduledRealm,
   scheduledRealmRecv,
+  scheduledRealmRecvDecoded,
   scheduledRealmSend,
+  scheduledRealmSendDirect,
   recordRealmState,
 } from 'internal:scheduler-native';
 import { env } from 'internal:process';
@@ -43,6 +50,13 @@ type RawSendFn = (
   stores: Uint8Array[],
   ports: [number, number][],
   sabs?: SharedArrayBuffer[],
+) => void;
+
+type DirectSendFn = (
+  header: Uint8Array,
+  value: unknown,
+  transferABs?: ArrayBuffer[],
+  ports?: [number, number][],
 ) => void;
 
 interface ControlChannel {
@@ -227,6 +241,18 @@ interface TransportObservationInput {
   parts: readonly Uint8Array[];
 }
 
+function cloneObservedPart(part: Uint8Array): Uint8Array {
+  const buf = part.buffer;
+  if (buf instanceof ArrayBuffer && buf.resizable) {
+    const copy = new Uint8Array(
+      new ArrayBuffer(part.byteLength, { maxByteLength: buf.maxByteLength }),
+    );
+    copy.set(part);
+    return copy;
+  }
+  return part.slice();
+}
+
 /**
  * Shared lifecycle and dispatch logic for transport-backed realm ports.
  *
@@ -241,10 +267,12 @@ export abstract class BaseTransportPort extends EventTarget {
   #sequence = 0;
   #diagnosticPort = traceControl ? ++nextDiagnosticPort : 0;
   #send: RawSendFn;
+  #sendDirect?: DirectSendFn;
 
-  constructor(send: RawSendFn) {
+  constructor(send: RawSendFn, sendDirect?: DirectSendFn) {
     super();
     this.#send = send;
+    this.#sendDirect = sendDirect;
     WeakMapPrototypeSet(controlChannels, this, {
       post: (kind, correlation, message, transfer, deliverWhenClosed) => {
         this.#postEnvelope({ kind, correlation }, message, transfer, deliverWhenClosed);
@@ -415,6 +443,11 @@ export abstract class BaseTransportPort extends EventTarget {
     return () => this.#observers.delete(observer);
   }
 
+  /** Whether any `TransportObserver` is currently attached. @internal */
+  protected _hasObservers(): boolean {
+    return this.#observers.size > 0;
+  }
+
   /** Offer one live frame to matching observers. */
   #observe(input: TransportObservationInput): void {
     const metadata: TransportFrameMetadata = {
@@ -438,7 +471,7 @@ export abstract class BaseTransportPort extends EventTarget {
       try {
         observer.next({
           ...metadata,
-          parts: input.parts.map((part) => part.slice()),
+          parts: input.parts.map(cloneObservedPart),
         });
       } catch (error) {
         this.#reportObserverError(observer, error);
@@ -509,45 +542,60 @@ export abstract class BaseTransportPort extends EventTarget {
     const rawTransfer: Transferable[] | undefined = Array.isArray(transferOrOpts)
       ? (transferOrOpts as Transferable[])
       : (transferOrOpts as StructuredSerializeOptions | undefined)?.transfer;
-    const transferABs: ArrayBuffer[] = [];
-    const portInfos: [number, number][] = [];
-    for (const item of rawTransfer ?? []) {
-      if (item instanceof ArrayBuffer) {
-        transferABs.push(item);
-      } else if (item instanceof MessagePort) {
-        if (!this._supportsPortTransfer()) {
+    let transferABs: ArrayBuffer[] | undefined;
+    let portInfos: [number, number][] | undefined;
+    if (rawTransfer !== undefined && rawTransfer.length > 0) {
+      transferABs = [];
+      portInfos = [];
+      for (const item of rawTransfer) {
+        if (item instanceof ArrayBuffer) {
+          transferABs.push(item);
+        } else if (item instanceof MessagePort) {
+          if (!this._supportsPortTransfer()) {
+            throw new TypeError(
+              `${this.constructor.name} transfer list only supports ArrayBuffer values`,
+            );
+          }
+          const { p2Handle, p2WakeReadFd, qHandle, qWakeReadFd } = (
+            createTransitChannel as () => {
+              p2Handle: number;
+              p2WakeReadFd: number;
+              qHandle: number;
+              qWakeReadFd: number;
+            }
+          )();
+          item._transferCrossThread(p2Handle, p2WakeReadFd);
+          portInfos.push([qHandle, qWakeReadFd]);
+        } else {
           throw new TypeError(
-            `${this.constructor.name} transfer list only supports ArrayBuffer values`,
+            `${this.constructor.name} transfer list only supports ArrayBuffer and MessagePort values`,
           );
         }
-        const { p2Handle, p2WakeReadFd, qHandle, qWakeReadFd } = (
-          createTransitChannel as () => {
-            p2Handle: number;
-            p2WakeReadFd: number;
-            qHandle: number;
-            qWakeReadFd: number;
-          }
-        )();
-        item._transferCrossThread(p2Handle, p2WakeReadFd);
-        portInfos.push([qHandle, qWakeReadFd]);
-      } else {
-        throw new TypeError(
-          `${this.constructor.name} transfer list only supports ArrayBuffer and MessagePort values`,
-        );
       }
+    }
+    if (this.#observers.size === 0 && this.#sendDirect !== undefined) {
+      this.#sendDirect(
+        encodeEnvelope(envelope),
+        message,
+        transferABs && transferABs.length > 0 ? transferABs : undefined,
+        portInfos && portInfos.length > 0 ? portInfos : undefined,
+      );
+      this.#trace('sent', envelope);
+      return;
     }
     const sabs: SharedArrayBuffer[] | undefined = this._supportsSharedArrayBuffer()
       ? []
       : undefined;
     const parts = (
       serialize as (v: unknown, t?: ArrayBuffer[], s?: SharedArrayBuffer[]) => Uint8Array[]
-    )(message, transferABs.length > 0 ? transferABs : undefined, sabs);
+    )(message, transferABs && transferABs.length > 0 ? transferABs : undefined, sabs);
     const [data, ...stores] = parts;
+    const ports = portInfos ?? [];
     this.#send(
       encodeEnvelope(envelope),
       data!,
       stores,
-      portInfos,
+      ports,
       sabs && sabs.length > 0 ? sabs : undefined,
     );
     this.#trace('sent', envelope);
@@ -557,7 +605,7 @@ export abstract class BaseTransportPort extends EventTarget {
         envelope,
         payloadBytes: parts.reduce((total, part) => total + part.byteLength, 0),
         arrayBufferTransfers: stores.length,
-        portTransfers: portInfos.length,
+        portTransfers: ports.length,
         parts,
       });
     }
@@ -670,6 +718,45 @@ export abstract class BaseTransportPort extends EventTarget {
     _markEventTrusted(event);
     this.dispatchEvent(event);
   }
+  /**
+   * Route an already-deserialized incoming message from the zero-copy fast path.
+   *
+   * Only called when started and no `TransportObserver` is attached.
+   *
+   * @internal
+   */
+  protected _dispatchDecodedMessage(
+    ok: boolean,
+    payload: unknown,
+    ports: MessagePort[] = [],
+    header?: Uint8Array,
+  ): void {
+    const envelope = decodeEnvelope(header);
+    this.#trace('received', envelope);
+    if (!ok) {
+      this.#trace('decode-error', envelope);
+      const event = new MessageEvent('messageerror', { data: payload });
+      _markEventTrusted(event);
+      this.dispatchEvent(event);
+      return;
+    }
+    if (envelope.kind !== EnvelopeKind.Message) {
+      for (const handler of this.#controlHandlers) {
+        if (handler(envelope, payload)) {
+          this.#trace('handled', envelope);
+          return;
+        }
+      }
+      this.#trace('unclaimed', envelope);
+      return;
+    }
+    const event = new MessageEvent('message', {
+      data: payload,
+      ports,
+    });
+    _markEventTrusted(event);
+    this.dispatchEvent(event);
+  }
   /** Register a runtime protocol handler; exposed only via `addControlHandler()`. */
   #addControlHandler(
     handler: (envelope: Envelope, value: unknown) => boolean,
@@ -719,6 +806,18 @@ export type RealmFrame = [
 ];
 
 /**
+ * One frame deserialized directly in native code on the unobserved fast path.
+ *
+ * @internal
+ */
+export type DecodedRealmFrame = [
+  ok: boolean,
+  payload: unknown,
+  ports: [number, number][],
+  header?: Uint8Array,
+];
+
+/**
  * One end of a realm message channel.
  *
  * A link owns nothing but the movement of bytes. Serialization, transfer-list
@@ -748,8 +847,12 @@ export interface RealmLink {
     ports: [number, number][],
     sabs?: SharedArrayBuffer[],
   ): void;
+  /** Optional zero-copy direct send when no `TransportObserver` is attached. */
+  sendDirect?: DirectSendFn;
   /** Take every frame currently queued. */
   drain(): RealmFrame[];
+  /** Optional direct-decoded drain when started and unobserved. */
+  drainDecoded?(): DecodedRealmFrame[];
   /** Release transport-owned resources when the port closes. */
   close?(): void;
   /**
@@ -774,7 +877,12 @@ export class RealmPort extends BaseTransportPort {
   #onmessageerror: ((ev: Event) => void) | null = null;
 
   constructor(link: RealmLink) {
-    super((header, data, stores, ports, sabs) => link.send(header, data, stores, ports, sabs));
+    super(
+      (header, data, stores, ports, sabs) => link.send(header, data, stores, ports, sabs),
+      link.sendDirect
+        ? (header, value, transferABs, ports) => link.sendDirect!(header, value, transferABs, ports)
+        : undefined,
+    );
     this.#link = link;
   }
 
@@ -863,6 +971,16 @@ export class RealmPort extends BaseTransportPort {
    * @internal
    */
   _drain(): void {
+    if (this._started && !this._hasObservers() && this.#link.drainDecoded !== undefined) {
+      for (const [ok, payload, portArr, header] of this.#link.drainDecoded()) {
+        const ports =
+          portArr.length > 0
+            ? portArr.map(([handle, wakeFd]) => MessagePort._fromTransit(handle, wakeFd))
+            : [];
+        this._dispatchDecodedMessage(ok, payload, ports, header);
+      }
+      return;
+    }
     for (const [byteArr, portArr, header, sabArr] of this.#link.drain()) {
       const [buf, ...stores] = byteArr;
       if (!buf) continue;
@@ -898,7 +1016,17 @@ export function parentRealmLink(wakeFd: number): RealmLink {
           sabs?: SharedArrayBuffer[],
         ) => void
       )(header, data, stores, ports, sabs),
+    sendDirect: (header, value, transferABs, ports) =>
+      (
+        nativeSendDirect as (
+          h: Uint8Array,
+          v: unknown,
+          t?: ArrayBuffer[],
+          p?: [number, number][],
+        ) => void
+      )(header, value, transferABs, ports),
     drain: () => (nativeRecv as () => RealmFrame[])(),
+    drainDecoded: () => (nativeRecvDecoded as () => DecodedRealmFrame[])(),
   };
 }
 
@@ -914,7 +1042,10 @@ export function scheduledRealmLink(handle: number, wakeFd: number): RealmLink {
     supportsPortTransfer: true,
     send: (header, data, stores, ports, sabs) =>
       scheduledRealmSend(handle, header, data, stores, ports, sabs),
+    sendDirect: (header, value, transferABs, ports) =>
+      scheduledRealmSendDirect(handle, header, value, transferABs, ports),
     drain: () => scheduledRealmRecv(handle) as RealmFrame[],
+    drainDecoded: () => scheduledRealmRecvDecoded(handle) as DecodedRealmFrame[],
     release: () => closeScheduledRealm(handle),
   };
 }
@@ -945,7 +1076,18 @@ export function sandboxRealmLink(handle: number, wakeFd: number): RealmLink {
           sabs?: SharedArrayBuffer[],
         ) => void
       )(handle, header, data, stores, ports, sabs),
+    sendDirect: (header, value, transferABs, ports) =>
+      (
+        sandboxPortSendDirect as (
+          handle: number,
+          h: Uint8Array,
+          v: unknown,
+          t?: ArrayBuffer[],
+          p?: [number, number][],
+        ) => void
+      )(handle, header, value, transferABs, ports),
     drain: () => (sandboxPortRecv as (handle: number) => RealmFrame[])(handle),
+    drainDecoded: () => (sandboxPortRecvDecoded as (handle: number) => DecodedRealmFrame[])(handle),
   };
 }
 

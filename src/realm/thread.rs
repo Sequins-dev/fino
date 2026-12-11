@@ -42,14 +42,15 @@ pub struct TransferredPortInfo {
 /// every message just to discover what it was looking at.
 ///
 /// `data` is the V8 ValueSerializer wire format for the message value.
-/// `transfer_stores` holds raw bytes for each transferred ArrayBuffer.
+/// `transfer_stores` holds either zero-copy backing stores (in-process) or raw
+/// bytes (cross-process) for each transferred ArrayBuffer.
 /// `transfer_ports` carries transit channel info for each transferred
 /// MessagePort so the receiver can reconstruct a live cross-thread port.
 #[derive(Debug)]
 pub struct ThreadMessage {
     pub header: Vec<u8>,
     pub data: Vec<u8>,
-    pub transfer_stores: Vec<Vec<u8>>,
+    pub transfer_stores: Vec<super::serializer::TransferStore>,
     pub transfer_ports: Vec<TransferredPortInfo>,
     pub sab_stores: Vec<super::serializer::SendSyncBs>,
 }
@@ -235,10 +236,16 @@ pub fn spawn_sandbox_realm(config: SpawnConfig) -> Result<ThreadRealmHandle, Str
 pub fn create_thread_port_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> v8::Local<'s, v8::Module> {
-    let export_names: Vec<v8::Local<v8::String>> = ["nativeSend", "nativeRecv", "getWakeReadFd"]
-        .iter()
-        .map(|n| v8::String::new(scope, n).unwrap())
-        .collect();
+    let export_names: Vec<v8::Local<v8::String>> = [
+        "nativeSend",
+        "nativeSendDirect",
+        "nativeRecv",
+        "nativeRecvDecoded",
+        "getWakeReadFd",
+    ]
+    .iter()
+    .map(|n| v8::String::new(scope, n).unwrap())
+    .collect();
 
     let module_name = v8::String::new(scope, "internal:thread-port").unwrap();
     v8::Module::create_synthetic_module(scope, module_name, &export_names, thread_port_eval_steps)
@@ -251,7 +258,9 @@ fn thread_port_eval_steps<'a>(
     v8::callback_scope!(unsafe let scope, context);
 
     crate::set_fn!(scope, module, "nativeSend", native_send);
+    crate::set_fn!(scope, module, "nativeSendDirect", native_send_direct);
     crate::set_fn!(scope, module, "nativeRecv", native_recv);
+    crate::set_fn!(scope, module, "nativeRecvDecoded", native_recv_decoded);
     crate::set_fn!(scope, module, "getWakeReadFd", native_get_wake_read_fd);
 
     Some(v8::undefined(scope).into())
@@ -307,6 +316,61 @@ fn native_send(
     }
 }
 
+/// JS: `nativeSendDirect(header: Uint8Array, value: any, transferABs?: ArrayBuffer[],
+/// ports?: [handle,wakeReadFd][]): void`
+///
+/// Serializes `value` directly into a `ThreadMessage` without allocating
+/// intermediate V8 `Uint8Array`s. For in-process realms (`wake_write_fd` is
+/// `Some`), transferred `ArrayBuffer` backing stores move with zero copies.
+fn native_send_direct(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let state_rc = get_state(scope);
+    let (maybe_tx, maybe_wake_write) = {
+        let st = state_rc.borrow();
+        (st.channel_tx.clone(), st.wake_write_fd)
+    };
+    let in_process = maybe_wake_write.is_some();
+    let Some(msg) = super::serializer::serialize_to_thread_message(
+        scope,
+        args.get(0),
+        args.get(1),
+        args.get(2),
+        args.get(3),
+        in_process,
+    ) else {
+        return;
+    };
+
+    if let Some(tx) = maybe_tx {
+        let _ = tx.send(msg);
+        if let Some(wake_write) = maybe_wake_write {
+            crate::fdutil::wake(wake_write);
+        }
+    }
+}
+
+fn drain_channel_messages(scope: &mut v8::PinScope) -> Vec<ThreadMessage> {
+    let state_rc = get_state(scope);
+    let st = state_rc.borrow();
+    if let Some(wake_read) = st.wake_read_fd {
+        consume_wake(wake_read);
+    }
+    if let Some(rx) = st.channel_rx.as_ref() {
+        let mut v = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            v.push(msg);
+        }
+        crate::scheduler_native::FRAMES_DRAINED
+            .fetch_add(v.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        v
+    } else {
+        Vec::new()
+    }
+}
+
 /// JS: `nativeRecv(): [Uint8Array, ...Uint8Array[]][]`
 ///
 /// Non-blocking drain of `channel_rx`. Returns all currently buffered messages
@@ -320,26 +384,21 @@ fn native_recv(
 ) {
     // Clear the signal before draining the queue. A concurrent send after the
     // drain then leaves its wake byte behind for the next readiness watch.
-    let messages = {
-        let state_rc = get_state(scope);
-        let st = state_rc.borrow();
-        if let Some(wake_read) = st.wake_read_fd {
-            consume_wake(wake_read);
-        }
-        if let Some(rx) = st.channel_rx.as_ref() {
-            let mut v = Vec::new();
-            while let Ok(msg) = rx.try_recv() {
-                v.push(msg);
-            }
-            crate::scheduler_native::FRAMES_DRAINED
-                .fetch_add(v.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            v
-        } else {
-            Vec::new()
-        }
-    };
-
+    let messages = drain_channel_messages(scope);
     rv.set(crate::realm::transit::build_message_array(scope, messages).into());
+}
+
+/// JS: `nativeRecvDecoded(): [boolean, any, [number, number][], Uint8Array][]`
+///
+/// Non-blocking drain of `channel_rx`, deserializing each `ThreadMessage`
+/// directly in Rust without intermediate `Uint8Array`s.
+fn native_recv_decoded(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let messages = drain_channel_messages(scope);
+    rv.set(super::serializer::deserialize_message_array(scope, messages).into());
 }
 
 /// JS: `getWakeReadFd(): number`

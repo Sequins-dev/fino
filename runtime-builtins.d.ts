@@ -192,6 +192,10 @@ declare module 'internal:loader-hooks' {
     column: number,
   ): OriginalPosition | null;
   /**
+   * Return the cached source map JSON string for a compiled resource, or `null`.
+   */
+  export function getSourceMap(resource: string): string | null;
+  /**
    * Register the JavaScript resolver used by the Rust loader.
    */
   export function registerResolve(
@@ -265,6 +269,11 @@ declare module 'internal:loader-hooks' {
    * whenever any of them does.
    */
   export function builtinDigest(): string;
+  /**
+   * Synchronously load and evaluate a synchronous builtin module on behalf of
+   * `internal:loader`, returning its namespace object.
+   */
+  export function loadBuiltinSync(specifier: string): Record<string, unknown>;
 }
 
 /**
@@ -419,6 +428,11 @@ declare module 'internal:serializer' {
     sabStores?: SharedArrayBuffer[],
   ): unknown;
   /**
+   * Clone a value (with optional transferred `ArrayBuffer`s) in a single
+   * native call without allocating intermediate `Uint8Array`s.
+   */
+  export function clone(value: unknown, transferList?: ArrayBuffer[]): unknown;
+  /**
    * Detach an `ArrayBuffer`.
    */
   export function detachArrayBuffer(buffer: ArrayBuffer): void;
@@ -463,9 +477,22 @@ declare module 'internal:thread-port' {
    */
   export function nativeSend(data: Uint8Array): void;
   /**
+   * Serialize and send a value directly to the paired thread port.
+   */
+  export function nativeSendDirect(
+    header: Uint8Array,
+    value: unknown,
+    transferABs?: ArrayBuffer[],
+    ports?: [number, number][],
+  ): void;
+  /**
    * Receive bytes from the paired thread port.
    */
   export function nativeRecv(): Uint8Array | null;
+  /**
+   * Receive and deserialize queued messages directly from the paired thread port.
+   */
+  export function nativeRecvDecoded(): Array<[boolean, unknown, [number, number][], Uint8Array?]>;
   /**
    * Return the wake fd for the paired thread port.
    */
@@ -598,6 +625,39 @@ declare module 'internal:realm-native' {
    * Force-terminate V8 execution on a sandbox child realm.
    */
   export function forceSandboxContext(context: unknown): void;
+  /**
+   * Send bytes to a sandbox child port.
+   */
+  export function sandboxPortSend(
+    handle: number,
+    header: Uint8Array,
+    data: Uint8Array,
+    stores?: Uint8Array[],
+    ports?: [number, number][],
+    sabs?: SharedArrayBuffer[],
+  ): void;
+  /**
+   * Serialize and send a value directly to a sandbox child port.
+   */
+  export function sandboxPortSendDirect(
+    handle: number,
+    header: Uint8Array,
+    value: unknown,
+    transferABs?: ArrayBuffer[],
+    ports?: [number, number][],
+  ): void;
+  /**
+   * Receive bytes from a sandbox child port.
+   */
+  export function sandboxPortRecv(
+    handle: number,
+  ): Array<[Uint8Array[], [number, number][], Uint8Array?, SharedArrayBuffer[]?]>;
+  /**
+   * Receive and deserialize queued messages directly from a sandbox child port.
+   */
+  export function sandboxPortRecvDecoded(
+    handle: number,
+  ): Array<[boolean, unknown, [number, number][], Uint8Array?]>;
   /**
    * Return the port wake fd for a sandbox child realm.
    */
@@ -768,9 +828,19 @@ declare module 'internal:scheduler-native' {
     ports?: [number, number][],
     sabs?: SharedArrayBuffer[],
   ): void;
+  export function scheduledRealmSendDirect(
+    handle: number,
+    header: Uint8Array,
+    value: unknown,
+    transferABs?: ArrayBuffer[],
+    ports?: [number, number][],
+  ): void;
   export function scheduledRealmRecv(
     handle: number,
   ): Array<[Uint8Array[], [number, number][], Uint8Array?, SharedArrayBuffer[]?]>;
+  export function scheduledRealmRecvDecoded(
+    handle: number,
+  ): Array<[boolean, unknown, [number, number][], Uint8Array?]>;
   export function takeScheduledRealmStatus(handle: number): {
     kind: 'pending' | 'done' | 'reload' | 'error';
     error?: string;
@@ -831,22 +901,11 @@ declare module 'internal:scheduler-native' {
     udata: number,
   ): number;
   export function registerReactorWake(owner: number, fd: number): void;
-  export type ReadinessChangeTuple = [
-    ident: number,
-    filter: number,
-    flags: number,
-    fflags: number,
-    data: number,
-    udata: number,
-    cancelOwner: number | null,
-    schedulerWake: boolean,
-    schedulerPoll: boolean,
-    borrowedFd: number | null,
-    traceId: number,
-  ];
-  export function takeSharedReadinessChanges(): ReadinessChangeTuple[];
+  export function takeSharedReadinessChanges(): Float64Array;
   /** Release a controller-owned descriptor after removing its kernel watch. */
   export function releaseSharedReadinessFd(fd: number): void;
+  /** Release a batch of controller-owned descriptors in one native call. */
+  export function releaseSharedReadinessFds(fds: Int32Array, count?: number): void;
   export function routeProcessReadiness(
     owner: number,
     ident: number,

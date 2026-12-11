@@ -350,4 +350,23 @@ describe('Reactor-pooled Realm basics', () => {
     await runPromise;
     t.ok(true, 'pooled realm terminated successfully');
   });
+  it('reuses a cached empty Float64Array on idle takeSharedLoopEvents drains and batches readiness fd release', async (t) => {
+    const unusedOwner = 0x7fff_fffe;
+    const first = schedulerNative.takeSharedLoopEvents(unusedOwner);
+    const second = schedulerNative.takeSharedLoopEvents(unusedOwner);
+    t.ok(first instanceof Float64Array, 'takeSharedLoopEvents returns a Float64Array');
+    t.equal(first.length, 0, 'idle drain is empty');
+    t.equal(first, second, 'consecutive empty drains reuse the cached per-isolate Float64Array');
+
+    // Run a burst of concurrent timer/port realms so the controller exercises
+    // flat Float64Array readiness changes and batched releaseSharedReadinessFds.
+    const entry = new URL('./fixtures/async-fn.ts', import.meta.url).pathname;
+    const realms = Array.from({ length: 12 }, () => new Realm<typeof asyncFn>({ entry }));
+    const results = await Promise.all(realms.map((realm, index) => realm.call(index + 1)));
+    t.deepEqual(
+      results,
+      Array.from({ length: 12 }, (_, index) => (index + 1) * 2),
+      'batched readiness controller delivered every concurrent completion',
+    );
+  });
 });

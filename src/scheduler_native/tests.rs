@@ -120,6 +120,7 @@ fn a_ready_realm_entered_elsewhere_does_not_preempt_this_worker() {
     assert!(!pool.should_yield(current));
     // Once the isolate is released by its worker, it can use ours.
     pool.inner.lock().unwrap().residents.remove(&other);
+    pool.sync_claimable();
     assert!(pool.should_yield(current));
 }
 
@@ -197,6 +198,7 @@ fn a_realm_blocking_a_native_thread_preempts_at_the_next_step() {
     inner.residents.remove(&blocked);
     inner.parked.insert(blocked, pending_item(blocked));
     drop(inner);
+    pool.sync_claimable();
     assert!(pool.should_yield(current));
 }
 
@@ -466,6 +468,7 @@ fn retired_ready_entries_do_not_hide_waiting_work() {
         inner.pending_signals.insert(3, 1);
         inner.ready.push_back(3);
     }
+    pool.sync_claimable();
     assert!(pool.should_yield(1));
 }
 
@@ -610,4 +613,87 @@ fn drive_slice_does_not_hold_state_borrow_across_scheduler_polling_fn() {
     deactivate(&mut workload, active);
     assert!(matches!(slice, Slice::Quiescent { polling: true }));
     drop_workload(workload);
+}
+
+#[test]
+fn claimable_atomic_tracks_submit_claim_offload_finish_and_shutdown() {
+    let pool = Arc::new(PoolShared::new());
+    let (worker, wake) = pool.register_worker();
+    let stop = AtomicBool::new(false);
+    let a = next_owner();
+    let b = next_owner();
+
+    assert_eq!(pool.claimable_hint(), 0);
+    assert!(!pool.should_yield(a));
+
+    // Submitting a parked workload makes it claimable.
+    pool.submit(pending_item(a));
+    assert_eq!(pool.claimable_hint(), 1);
+    assert!(pool.should_yield(b));
+
+    // Claiming moves `a` to resident -> claimable drops to 0.
+    let Claim::Work(item_a) = pool.claim(worker, &wake, None, &stop, CurrentState::Idle) else {
+        panic!("expected to claim a");
+    };
+    assert_eq!(item_a.owner, a);
+    assert_eq!(pool.claimable_hint(), 0);
+    assert!(!pool.should_yield(a));
+
+    // Signalling resident `a` itself does not increment claimable.
+    assert!(pool.signal(a));
+    assert_eq!(pool.claimable_hint(), 0);
+    assert!(!pool.should_yield(a));
+
+    // Submitting a second parked workload increments claimable to 1 -> `a` yields.
+    pool.submit(pending_item(b));
+    assert_eq!(pool.claimable_hint(), 1);
+    assert!(pool.should_yield(a));
+
+    // Returning an offloaded realm increments claimable; claiming decrements it.
+    let c = next_owner();
+    pool.inner.lock().unwrap().offloaded.insert(c);
+    assert!(pool.signal(c));
+    assert_eq!(
+        pool.claimable_hint(),
+        1,
+        "offloaded owner is not claimable until it returns"
+    );
+    pool.return_offloaded(pending_item(c));
+    assert_eq!(pool.claimable_hint(), 2);
+
+    // Finish remaining owners cleanly and verify shutdown sets claimable > 0.
+    assert_eq!(claim_order(&pool, worker, &wake, 2), [b, c]);
+    pool.finish(a);
+    owner_pools().lock().unwrap().remove(&a);
+    owner_pools().lock().unwrap().remove(&b);
+    assert_eq!(pool.claimable_hint(), 0);
+    assert!(!pool.should_yield(a));
+
+    pool.unregister_worker();
+    let registry = Mutex::new(Some(Arc::clone(&pool)));
+    let stopped = take_stopped_pool(&registry).unwrap();
+    assert!(stopped.claimable_hint() > 0);
+    assert!(stopped.should_yield(a));
+}
+
+#[test]
+fn dup_cloexec_and_track_borrowed_fd_work_outside_mailbox_lock() {
+    use super::mailbox::dup_cloexec;
+    let (read, write) = create_pipe().unwrap();
+    let owned = dup_cloexec(read).expect("dup_cloexec should duplicate readable pipe");
+    let mut mailbox = MailboxInner::default();
+    let borrowed = mailbox.track_borrowed_fd(owned);
+    assert_ne!(borrowed, read);
+    let removed = mailbox.borrowed_fds.remove(&borrowed);
+    assert!(mailbox.borrowed_fds.is_empty());
+    // Dropping outside the lock closes the borrowed fd without affecting `read`.
+    drop(removed);
+    unsafe {
+        assert_eq!(libc::write(write, b"z".as_ptr().cast(), 1), 1);
+        let mut byte = 0u8;
+        assert_eq!(libc::read(read, (&mut byte as *mut u8).cast(), 1), 1);
+        assert_eq!(byte, b'z');
+        libc::close(read);
+        libc::close(write);
+    }
 }

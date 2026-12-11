@@ -285,7 +285,7 @@ pub fn write_message(fd: RawFd, msg: &ThreadMessage) -> std::io::Result<()> {
     for s in &msg.transfer_stores {
         let sl = check_u32(s.len(), "transfer store length")?;
         payload.extend_from_slice(&sl.to_be_bytes());
-        payload.extend_from_slice(s);
+        payload.extend_from_slice(s.as_slice());
     }
     let total = check_u32(payload.len(), "total IPC payload length")?;
     write_all(fd, &total.to_be_bytes())?;
@@ -319,7 +319,9 @@ pub fn read_message(fd: RawFd) -> std::io::Result<ThreadMessage> {
     let mut stores = Vec::with_capacity(ns);
     for _ in 0..ns {
         let sl = u32_at!();
-        stores.push(p[pos..pos + sl].to_vec());
+        stores.push(super::serializer::TransferStore::Bytes(
+            p[pos..pos + sl].to_vec(),
+        ));
         pos += sl;
     }
     Ok(ThreadMessage {
@@ -821,7 +823,10 @@ mod tests {
         ThreadMessage {
             header: Vec::new(),
             data: data.to_vec(),
-            transfer_stores: stores,
+            transfer_stores: stores
+                .into_iter()
+                .map(crate::realm::serializer::TransferStore::Bytes)
+                .collect(),
             transfer_ports: Vec::new(),
             sab_stores: Vec::new(),
         }
@@ -994,7 +999,9 @@ mod tests {
         let msg = ThreadMessage {
             header: vec![1, 4, 9, 16],
             data: b"payload".to_vec(),
-            transfer_stores: vec![b"store".to_vec()],
+            transfer_stores: vec![crate::realm::serializer::TransferStore::Bytes(
+                b"store".to_vec(),
+            )],
             transfer_ports: Vec::new(),
             sab_stores: Vec::new(),
         };
@@ -1002,7 +1009,8 @@ mod tests {
         let got = read_message(b).unwrap();
         assert_eq!(got.header, vec![1, 4, 9, 16]);
         assert_eq!(got.data, b"payload".to_vec());
-        assert_eq!(got.transfer_stores, vec![b"store".to_vec()]);
+        let got_stores: Vec<&[u8]> = got.transfer_stores.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(got_stores, vec![b"store".as_slice()]);
         assert!(got.sab_stores.is_empty());
         unsafe {
             libc::close(a);
@@ -1075,7 +1083,12 @@ mod tests {
         write_message(a, &msg).unwrap();
         let got = read_message(b).unwrap();
         assert_eq!(got.data, b"main-data");
-        assert_eq!(got.transfer_stores, stores);
+        let got_stores: Vec<Vec<u8>> = got
+            .transfer_stores
+            .iter()
+            .map(|s| s.as_slice().to_vec())
+            .collect();
+        assert_eq!(got_stores, stores);
         unsafe {
             libc::close(a);
             libc::close(b);

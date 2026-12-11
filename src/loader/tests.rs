@@ -2,8 +2,13 @@ use std::path::{Path, PathBuf};
 
 use crate::state::{ImportDirective, ImportPattern, ImportRule};
 
+use super::compile::{
+    CODE_CACHE_HITS, CODE_CACHE_MISSES, CODE_CACHE_REJECTS, compile_cached_builtin_module,
+    seed_code_cache_for_test,
+};
 use super::registry::{
-    BuiltinKind, EXPLICIT_BUILTINS, SOURCE_BUILTINS, builtin_source_path, find_builtin,
+    BuiltinKind, EXPLICIT_BUILTINS, SOURCE_BUILTINS, all_builtins, builtin_source_path,
+    find_builtin, resolve_builtin_relative,
 };
 use super::resolve::{
     checked_fs_path, effective_directive, lexical_fs_candidates, pathconf_result_folds_case,
@@ -289,4 +294,113 @@ fn generated_source_builtins_preserve_invariants() {
     assert!(find_builtin("fino:profiler").is_some());
     assert!(find_builtin("fino:net/http/h2").is_none());
     assert!(find_builtin("fino:net/http/driver").is_none());
+}
+
+#[test]
+fn resolve_builtin_relative_matches_linear_scan() {
+    assert_eq!(
+        resolve_builtin_relative("internal:realm/transport-port", "./envelope.ts"),
+        Some("internal:realm/envelope")
+    );
+    assert_eq!(
+        resolve_builtin_relative(
+            "internal:realm/transport-port",
+            "../../globals/messaging.ts"
+        ),
+        Some("internal:globals/messaging")
+    );
+    assert_eq!(
+        resolve_builtin_relative("internal:realm/transport-port", "fino:bytes"),
+        None
+    );
+    assert_eq!(
+        resolve_builtin_relative("internal:realm/transport-port", "./does-not-exist.ts"),
+        None
+    );
+    // Verify the O(1) reverse map agrees with the first-match linear scan for
+    // every relative import pointing to a sibling in the same directory.
+    let mut checked = 0usize;
+    for (spec, kind) in all_builtins() {
+        let BuiltinKind::Source { path, .. } = kind else {
+            continue;
+        };
+        let Some((dir, file)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if dir != "internal/realm" {
+            continue;
+        }
+        let rel = format!("./{file}.ts");
+        let expected = all_builtins().find_map(|(candidate, _)| {
+            (builtin_source_path(candidate) == Some(*path)).then_some(*candidate)
+        });
+        assert_eq!(resolve_builtin_relative(spec, &rel), expected);
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn builtin_code_cache_hits_across_isolates_and_recovers_from_rejection() {
+    use std::sync::{Arc, atomic::Ordering};
+
+    crate::runtime::init_v8();
+    const TEST_SPEC: &str = "internal:code-cache-unit-test";
+    const TEST_SRC: &str =
+        "export function add(a, b) { return a + b; }\nexport const answer = add(20, 22);\n";
+
+    let eval_in_fresh_isolate = || -> i32 {
+        let mut isolate = v8::Isolate::new(
+            v8::CreateParams::default()
+                .array_buffer_allocator(crate::runtime::shared_allocator().clone()),
+        );
+        v8::scope!(let isolate_scope, &mut isolate);
+        let context = v8::Context::new(isolate_scope, Default::default());
+        let scope = &mut v8::ContextScope::new(isolate_scope, context);
+        let module = compile_cached_builtin_module(scope, TEST_SPEC, TEST_SRC, None)
+            .expect("module should compile");
+        module
+            .instantiate_module(scope, crate::loader::resolve_module_callback)
+            .expect("module should instantiate");
+        module.evaluate(scope).expect("module should evaluate");
+        let ns = module
+            .get_module_namespace()
+            .to_object(scope)
+            .expect("namespace object");
+        let key = v8::String::new(scope, "answer").unwrap();
+        ns.get(scope, key.into())
+            .unwrap()
+            .int32_value(scope)
+            .unwrap()
+    };
+
+    // First Isolate: cache miss, populates process-wide bytecode cache.
+    let misses_before = CODE_CACHE_MISSES.load(Ordering::Relaxed);
+    assert_eq!(eval_in_fresh_isolate(), 42);
+    assert!(CODE_CACHE_MISSES.load(Ordering::Relaxed) > misses_before);
+
+    // Second Isolate: consumes cached bytecode without rejection.
+    let hits_before = CODE_CACHE_HITS.load(Ordering::Relaxed);
+    assert_eq!(eval_in_fresh_isolate(), 42);
+    assert!(
+        CODE_CACHE_HITS.load(Ordering::Relaxed) > hits_before,
+        "second Isolate should hit the V8 bytecode cache"
+    );
+
+    // Corrupt the cached entry and verify V8 rejection falls back cleanly and
+    // refreshes the cache for the next Isolate.
+    seed_code_cache_for_test(TEST_SPEC, Arc::from(&[0xDE, 0xAD, 0xBE, 0xEF][..]));
+    let rejects_before = CODE_CACHE_REJECTS.load(Ordering::Relaxed);
+    assert_eq!(eval_in_fresh_isolate(), 42);
+    assert!(
+        CODE_CACHE_REJECTS.load(Ordering::Relaxed) > rejects_before,
+        "corrupted cache entry must be detected as rejected"
+    );
+
+    let hits_after_refresh = CODE_CACHE_HITS.load(Ordering::Relaxed);
+    assert_eq!(eval_in_fresh_isolate(), 42);
+    assert!(
+        CODE_CACHE_HITS.load(Ordering::Relaxed) > hits_after_refresh,
+        "refreshed cache entry should produce a cache hit"
+    );
 }

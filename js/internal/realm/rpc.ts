@@ -747,9 +747,29 @@ export class RpcServer {
     }
     const message = this.createServeMessage(specifier, method, 'call', body.trace);
     const scope = message === null ? null : _facadeServeOp.open(message);
-    new Promise<unknown>((res) =>
-      res(scope ? scope.run(() => scalarFn(...args)) : scalarFn(...args)),
-    ).then(
+    let raw: unknown;
+    let thenFn: unknown;
+    try {
+      raw = scope ? scope.run(() => scalarFn(...args)) : scalarFn(...args);
+      if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
+        thenFn = (raw as { then?: unknown }).then;
+      }
+    } catch (err: unknown) {
+      scope?.fail(err);
+      this.#fail(reqId, err);
+      return true;
+    }
+    if (typeof thenFn !== 'function') {
+      if (isAsyncIterable(raw)) {
+        const stream = raw as AsyncIterable<unknown>;
+        void this.#streamOut(reqId, scope ? scope.iterate(stream) : stream).catch(() => {});
+      } else {
+        scope?.end();
+        this.#sendResult(reqId, raw);
+      }
+      return true;
+    }
+    Promise.resolve(raw).then(
       (result) => {
         if (isAsyncIterable(result)) {
           const stream = result as AsyncIterable<unknown>;
