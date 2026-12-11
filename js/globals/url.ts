@@ -1,102 +1,22 @@
 /**
  * WHATWG URL and URLSearchParams globals.
  *
- * This is a pure-JS implementation of the common WHATWG URL Standard
- * (https://url.spec.whatwg.org/) surface used by the runtime. It handles
- * absolute URL parsing, relative URL resolution against a base, URL property
- * mutation/serialization, and URLSearchParams construction, mutation, and
- * iteration semantics. No native binding or C library is used; all parsing is
- * done in JS.
+ * Pure-TypeScript implementation of the WHATWG URL Standard
+ * (https://url.spec.whatwg.org/) and WebIDL interface descriptors. Implements
+ * the §4.3 Basic URL Parser state machine, §3.5 host/IPv4/IPv6/opaque-host
+ * parsing with Unicode UTS #46 IDNA (`internal:net/punycode`), §4.4
+ * serialization (including non-special empty-host `/.` prefixing), §4.5 origin
+ * serialization (including `blob:` inner `http`/`https` filtering), §6.1 URL
+ * setters via `state override`, and §5–§6.2 `URLSearchParams` with lazy live
+ * URL synchronization.
  *
- * The release baseline is intentionally practical rather than WPT-complete.
- * Coverage locks common HTTP(S), file, special and non-special scheme behavior,
- * IDNA/Punycode host serialization, bracketed IPv6 normalization, numeric IPv4
- * forms, percent-encoding through setters, relative-path/query/hash
- * resolution, and live URLSearchParams mutation during iteration.
- *
- *
- * ## Architecture
- *
- * A parsed URL is stored as a plain object with eight string fields:
- *
- *   { scheme, username, password, host, port, pathname, search, hash }
- *
- * This "state object" is the single source of truth for all property getters.
- * Setters mutate the state object directly (e.g. `url.hostname = 'foo'` sets
- * `state.host`). Serialization via `_serialize()` concatenates the fields in
- * the correct order.
- *
- * `URLSearchParams` has an `#onUpdate` callback. When a `URLSearchParams`
- * instance is attached to a `URL` (via `url.searchParams`), mutations to
- * the params object call `onUpdate(queryString)`, which stores the new query
- * string back into `url.#state.search`. Conversely, when `url.search` is set
- * directly, `url.#params.setQuery()` is called to resync the params list.
- * This keeps the URL's `search` property and its `searchParams` in sync
- * without a round-trip through the full parser.
- *
- *
- * ## URL parsing
- *
- * `_parseURL(input, base)` is a hand-rolled parser, not the complete
- * state-machine/tokenizer specified by the WHATWG standard. It handles the
- * release baseline:
- *
- * - Absolute URLs with authority (`scheme://user:pass@host:port/path?q#f`)
- * - Opaque URLs without authority (`data:`, `javascript:`)
- * - Relative URLs resolved against a base via `_resolveRelative()`
- *
- * Relative resolution follows RFC 3986 §5.2: same-fragment, same-query,
- * protocol-relative, absolute-path, and relative-path references are each
- * handled as a special case before falling through to the generic merge-with-
- * base-directory logic.
- *
- * `_normalizePath()` resolves `.` and `..` segments in slash-based output
- * paths. Opaque non-special paths, such as `custom:opaque/./value`, preserve
- * their path text because relative path merging is not valid for opaque bases.
- *
- *
- * ## Default port stripping
- *
- * The WHATWG spec says that default ports must be excluded from the URL
- * serialization. `_parseURL` strips default ports on parse (e.g. `:80` for
- * HTTP, `:443` for HTTPS), so they never appear in `url.port` or `url.href`.
- * Setters that modify the scheme or port also strip defaults.
- *
- *
- * ## URLSearchParams encoding
- *
- * URLSearchParams uses `application/x-www-form-urlencoded` encoding, which
- * differs from URL component percent-encoding in two ways: spaces become `+`
- * (not `%20`), and the safe character set is narrower. The `_formEncode` /
- * `_formDecode` helpers implement this directly: they walk the string by code
- * point, encode each to UTF-8 bytes, and percent-escape them (decoding reverses
- * the process, running the decoded bytes through a UTF-8 decoder that emits
- * U+FFFD for malformed sequences). The runtime's `encodeURIComponent` /
- * `decodeURIComponent` are not used. Mutation methods preserve the
- * observable WHATWG ordering contract for common cases: `append()` adds to the
- * end, `set()` keeps the first matching position and removes later duplicates,
- * `sort()` is stable for duplicate names, and iterators observe live changes.
- *
- *
- * ## Host normalization
- *
- * Domain hostnames are lowercased and serialized through a small Punycode
- * encoder for IDNA-style labels. Bracketed IPv6 addresses are validated,
- * expanded, and compressed to canonical shortest-form text. Special-scheme
- * numeric IPv4 host forms are normalized to dotted decimal.
- *
- *
- * ## What is NOT implemented
- *
- * - Full WHATWG URL state machine/tokenizer parity with all parser states.
- * - The full host parser validation matrix for every invalid IPv4/domain edge.
- * - WPT-level coverage for every control-character, Windows path, and
- *   non-special scheme edge.
- *
- * These omissions are intentional. The implemented subset covers practical
- * runtime URL handling and documented release corpus behavior. Add missing
- * features only when a concrete use case requires them.
- *
+ * Useful references:
+ * - WHATWG URL Standard: https://url.spec.whatwg.org/
+ * - WHATWG URL §3 (Hosts & IDNA): https://url.spec.whatwg.org/#hosts-(domains-and-ip-addresses)
+ * - WHATWG URL §4.3 (Basic URL Parser): https://url.spec.whatwg.org/#concept-basic-url-parser
+ * - WHATWG URL §4.5 (Origin): https://url.spec.whatwg.org/#origin
+ * - WHATWG URL §6 (API): https://url.spec.whatwg.org/#api
+ * - W3C File API (Blob URLs): https://w3c.github.io/FileAPI/#url
  *
  * ```ts no_run
  * // URL and URLSearchParams are available via globalThis
@@ -122,45 +42,95 @@
  *
  */
 import { v4 as _uuidV4 } from 'fino:uuid';
-import { makeMembersEnumerable } from 'internal:globals/webidl';
-import { domainToAscii } from 'internal:net/punycode';
+import { patchWebIdlInterface } from 'internal:globals/webidl';
+import { tryDomainToAscii } from 'internal:net/punycode';
 import { Blob } from './blob.ts';
+
 // ---------------------------------------------------------------------------
-// Internal types
+// Internal types & constants
 // ---------------------------------------------------------------------------
+
 /**
- * Parsed URL component state — the plain-object representation described in
- * the module header. All fields are already-normalized strings; `_serialize`
- * concatenates them into an href and every URL getter reads from one of them.
+ * WHATWG URL §4.1 internal URL record.
+ *
+ * - `host`: `null` (no host), `''` (empty host, e.g. `file:///` or `foo://`),
+ *   or serialized domain / IPv4 / bracketed IPv6 / opaque host string.
+ * - `port`: `null` (absent or stripped default port) or integer `0..65535`.
+ * - `path`: `string` when the URL has an opaque path; `string[]` list of
+ *   percent-encoded path segments otherwise.
+ * - `query` / `fragment`: `null` when absent; `''` when present but empty.
  */
-interface URLState {
+interface URLRecord {
   scheme: string;
   username: string;
   password: string;
-  host: string;
-  port: string;
-  pathname: string;
-  search: string;
-  hash: string;
+  host: string | null;
+  port: number | null;
+  path: string | string[];
+  query: string | null;
+  fragment: string | null;
 }
+
+// WHATWG URL §4.3 Basic URL Parser states.
+const STATE_SCHEME_START = 0;
+const STATE_SCHEME = 1;
+const STATE_NO_SCHEME = 2;
+const STATE_SPECIAL_RELATIVE_OR_AUTHORITY = 3;
+const STATE_PATH_OR_AUTHORITY = 4;
+const STATE_RELATIVE = 5;
+const STATE_RELATIVE_SLASH = 6;
+const STATE_SPECIAL_AUTHORITY_SLASHES = 7;
+const STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES = 8;
+const STATE_AUTHORITY = 9;
+const STATE_HOST = 10;
+const STATE_HOSTNAME = 11;
+const STATE_PORT = 12;
+const STATE_FILE = 13;
+const STATE_FILE_SLASH = 14;
+const STATE_FILE_HOST = 15;
+const STATE_PATH_START = 16;
+const STATE_PATH = 17;
+const STATE_OPAQUE_PATH = 18;
+const STATE_QUERY = 19;
+const STATE_FRAGMENT = 20;
+
+const _DEFAULT_PORTS: Record<string, number> = {
+  ftp: 21,
+  http: 80,
+  https: 443,
+  ws: 80,
+  wss: 443,
+};
+
+function _isSpecialScheme(scheme: string): boolean {
+  return (
+    scheme === 'http' ||
+    scheme === 'https' ||
+    scheme === 'ws' ||
+    scheme === 'wss' ||
+    scheme === 'ftp' ||
+    scheme === 'file'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Blob URL store
+// ---------------------------------------------------------------------------
+
 const _blobUrlStore = new Map<string, Blob>();
+
 function _currentObjectUrlOrigin(): string {
-  const location = (
-    globalThis as {
-      location?: unknown;
-    }
-  ).location;
+  const location = (globalThis as { location?: unknown }).location;
   if (location === undefined || location === null) return 'null';
-  const state = _parseURL(String(location), null);
-  return state === null ? 'null' : _origin(state);
+  const record = _basicURLParse(String(location), null);
+  return record === null ? 'null' : _origin(record);
 }
+
 function _objectUrlWithoutFragment(url: string): string {
   const hashIndex = url.indexOf('#');
   return hashIndex < 0 ? url : url.slice(0, hashIndex);
 }
-function _stripURLTabsAndNewlines(value: string): string {
-  return value.replace(/[\x09\x0a\x0d]/g, '');
-}
+
 /**
  * Resolve a `blob:` object URL to the Blob it was created for.
  *
@@ -177,303 +147,492 @@ function _stripURLTabsAndNewlines(value: string): string {
  * @internal
  */
 export function _resolveObjectURL(url: string): Blob | null {
-  // Only blob: URLs can resolve to an object; skip the full parse otherwise.
-  // Request URLs are already-serialized hrefs, so a scheme prefix check is
-  // sufficient and avoids a URL parse on every non-blob request.
   const s = String(url);
   if (s.length < 5 || (s.charCodeAt(0) | 32) !== 98 || !/^blob:/i.test(s)) {
     return null;
   }
-  const parsed = _parseURL(s, null);
+  const parsed = _basicURLParse(s, null);
   if (parsed === null || parsed.scheme !== 'blob') return null;
-  return _blobUrlStore.get(_objectUrlWithoutFragment(_serialize(parsed))) ?? null;
+  return _blobUrlStore.get(_objectUrlWithoutFragment(_serializeURL(parsed))) ?? null;
 }
+
 // ---------------------------------------------------------------------------
-// application/x-www-form-urlencoded encoding (used by URLSearchParams)
+// 128-byte ASCII encode-set bitmask table & precomputed %XX hex table (Perf N10)
 // ---------------------------------------------------------------------------
-function _toHex2(n: number): string {
-  const h = n.toString(16).toUpperCase();
-  return h.length === 1 ? '0' + h : h;
+
+const ENC_C0 = 1 << 0;
+const ENC_FRAGMENT = 1 << 1;
+const ENC_QUERY = 1 << 2;
+const ENC_SPECIAL_QUERY = 1 << 3;
+const ENC_PATH = 1 << 4;
+const ENC_USERINFO = 1 << 5;
+const ENC_FORM_SAFE = 1 << 6; // 1 = safe in application/x-www-form-urlencoded
+
+const _ASCII_ENC = new Uint8Array(128);
+const _FORBIDDEN_HOST_CP = new Uint8Array(128);
+const _FORBIDDEN_DOMAIN_CP = new Uint8Array(128);
+const _HEX_PCT: string[] = new Array(256);
+
+{
+  const HEX = '0123456789ABCDEF';
+  for (let b = 0; b < 256; b++) {
+    _HEX_PCT[b] = '%' + HEX[b >> 4]! + HEX[b & 15]!;
+  }
+
+  // C0 control percent-encode set: 0x00..0x1F and 0x7F (plus non-ASCII >= 0x80).
+  const ALL_URL_SETS =
+    ENC_C0 | ENC_FRAGMENT | ENC_QUERY | ENC_SPECIAL_QUERY | ENC_PATH | ENC_USERINFO;
+  const setEnc = (idx: number, bits: number): void => {
+    _ASCII_ENC[idx] = (_ASCII_ENC[idx] ?? 0) | bits;
+  };
+  for (let c = 0; c <= 0x1f; c++) setEnc(c, ALL_URL_SETS);
+  setEnc(0x7f, ALL_URL_SETS);
+
+  // Fragment percent-encode set: C0 + space, ", <, >, `
+  for (const ch of ' "<>`') setEnc(ch.charCodeAt(0), ENC_FRAGMENT);
+
+  // Query percent-encode set: C0 + space, ", #, <, >
+  for (const ch of ' "#<>') {
+    setEnc(ch.charCodeAt(0), ENC_QUERY | ENC_SPECIAL_QUERY | ENC_PATH | ENC_USERINFO);
+  }
+
+  // Special-query percent-encode set: query + '
+  setEnc(0x27, ENC_SPECIAL_QUERY);
+
+  // Path percent-encode set: query + ?, ^, `, {, }
+  for (const ch of '?^`{}') {
+    setEnc(ch.charCodeAt(0), ENC_PATH | ENC_USERINFO);
+  }
+
+  // Userinfo percent-encode set: path + /, :, ;, =, @, [, \, ], |
+  for (const ch of '/:;=@[\\]|') {
+    setEnc(ch.charCodeAt(0), ENC_USERINFO);
+  }
+
+  // application/x-www-form-urlencoded safe ASCII: A-Z a-z 0-9 * - . _
+  for (let c = 0x30; c <= 0x39; c++) setEnc(c, ENC_FORM_SAFE);
+  for (let c = 0x41; c <= 0x5a; c++) setEnc(c, ENC_FORM_SAFE);
+  for (let c = 0x61; c <= 0x7a; c++) setEnc(c, ENC_FORM_SAFE);
+  setEnc(0x2a, ENC_FORM_SAFE); // *
+  setEnc(0x2d, ENC_FORM_SAFE); // -
+  setEnc(0x2e, ENC_FORM_SAFE); // .
+  setEnc(0x5f, ENC_FORM_SAFE); // _
+
+  // WHATWG §3.5 forbidden host code points:
+  // U+0000, U+0009, U+000A, U+000D, U+0020, #, /, :, <, >, ?, @, [, \, ], ^, |
+  for (const code of [
+    0x00, 0x09, 0x0a, 0x0d, 0x20, 0x23, 0x2f, 0x3a, 0x3c, 0x3e, 0x3f, 0x40, 0x5b, 0x5c, 0x5d, 0x5e,
+    0x7c,
+  ]) {
+    _FORBIDDEN_HOST_CP[code] = 1;
+    _FORBIDDEN_DOMAIN_CP[code] = 1;
+  }
+  // WHATWG §3.5 forbidden domain code points: forbidden host + all C0, %, DEL.
+  for (let c = 0; c <= 0x1f; c++) _FORBIDDEN_DOMAIN_CP[c] = 1;
+  _FORBIDDEN_DOMAIN_CP[0x25] = 1; // %
+  _FORBIDDEN_DOMAIN_CP[0x7f] = 1; // DEL
 }
-// ---------------------------------------------------------------------------
-// Percent-encoding (WHATWG URL Standard)
-// ---------------------------------------------------------------------------
-// Encode a single code point as %XX (or %XX%XX... for multi-byte).
+
 function _pctEncodeCP(cp: number): string {
-  if (cp < 128) return '%' + _toHex2(cp);
-  // Multi-byte UTF-8
-  let encoded = '';
-  if (cp < 2048) {
-    encoded = '%' + _toHex2(192 | (cp >> 6)) + '%' + _toHex2(128 | (cp & 63));
-  } else if (cp < 65536) {
-    encoded =
-      '%' +
-      _toHex2(224 | (cp >> 12)) +
-      '%' +
-      _toHex2(128 | ((cp >> 6) & 63)) +
-      '%' +
-      _toHex2(128 | (cp & 63));
-  } else {
-    encoded =
-      '%' +
-      _toHex2(240 | (cp >> 18)) +
-      '%' +
-      _toHex2(128 | ((cp >> 12) & 63)) +
-      '%' +
-      _toHex2(128 | ((cp >> 6) & 63)) +
-      '%' +
-      _toHex2(128 | (cp & 63));
+  if (cp < 0x80) return _HEX_PCT[cp]!;
+  if (cp < 0x800) {
+    return _HEX_PCT[0xc0 | (cp >> 6)]! + _HEX_PCT[0x80 | (cp & 0x3f)]!;
   }
-  return encoded;
-}
-// Percent-encode `str` using the given encode-set (a string of chars to encode).
-// Existing valid %XX sequences are passed through unchanged (no double-encoding).
-// Any char in the encode set, any non-ASCII char, or any C0/DEL control is encoded.
-function _percentEncode(str: string, encodeSet: string): string {
-  // Fast path: most components (ASCII paths/queries with no reserved chars or
-  // existing escapes) need no encoding at all. Scan once and return the input
-  // unchanged, avoiding per-char string building.
-  let needsEncoding = false;
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code <= 31 || code === 37 || code > 126 || encodeSet.indexOf(str[i]!) >= 0) {
-      needsEncoding = true;
-      break;
-    }
+  if (cp < 0x10000) {
+    return (
+      _HEX_PCT[0xe0 | (cp >> 12)]! +
+      _HEX_PCT[0x80 | ((cp >> 6) & 0x3f)]! +
+      _HEX_PCT[0x80 | (cp & 0x3f)]!
+    );
   }
-  if (!needsEncoding) return str;
-  let result = '';
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    const code = str.charCodeAt(i);
-    // Pass through existing valid percent-encoded triplets
-    if (c === '%' && i + 2 < str.length && /^[0-9A-Fa-f]{2}$/.test(str.slice(i + 1, i + 3))) {
-      result += str.slice(i, i + 3);
-      i += 2;
-      continue;
-    }
-    // C0 controls (0x00-0x1F), DEL (0x7F), and non-ASCII (>0x7E) are always encoded
-    if (code <= 31 || code === 127 || code > 126) {
-      // Handle surrogate pairs for non-ASCII
-      let cp = code;
-      if (code >= 55296 && code <= 56319 && i + 1 < str.length) {
-        const lo = str.charCodeAt(i + 1);
-        if (lo >= 56320 && lo <= 57343) {
-          cp = 65536 + ((code - 55296) << 10) + (lo - 56320);
-          i++;
-        }
-      }
-      result += _pctEncodeCP(cp);
-      continue;
-    }
-    // Characters in the encode set
-    if (encodeSet.indexOf(c!) >= 0) {
-      result += _pctEncodeCP(code);
-      continue;
-    }
-    result += c;
-  }
-  return result;
+  return (
+    _HEX_PCT[0xf0 | (cp >> 18)]! +
+    _HEX_PCT[0x80 | ((cp >> 12) & 0x3f)]! +
+    _HEX_PCT[0x80 | ((cp >> 6) & 0x3f)]! +
+    _HEX_PCT[0x80 | (cp & 0x3f)]!
+  );
 }
-// WHATWG URL encode sets (chars beyond C0/non-ASCII that must be encoded per component)
-const _FRAGMENT_ENCODE_SET = ' "\'<>`';
-const _QUERY_ENCODE_SET = ' "#\'<>';
-const _PATH_ENCODE_SET = ' "#<>?`{}';
-const _USERINFO_ENCODE_SET = ' "\'#/:;<=>?@[\\]^`{|}~';
-function _encodeOpaquePath(path: string, hadSuffix: boolean): string {
-  if (!hadSuffix) return _percentEncode(path, _PATH_ENCODE_SET);
-  let encoded = _percentEncode(path, _PATH_ENCODE_SET.replace(' ', ''));
-  if (encoded.endsWith(' ')) encoded = encoded.slice(0, -1) + '%20';
-  return encoded;
-}
-/**
- * Encode a string using application/x-www-form-urlencoded percent-encoding.
- * Spaces → '+'; other non-safe chars → %XX.
- */
-function _formEncode(str: string): string {
-  str = _toUSVString(str);
-  let result = '';
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    const code = str.charCodeAt(i);
-    // Safe characters: A-Z a-z 0-9 * - . _
-    if (
-      (code >= 65 && code <= 90) ||
-      (code >= 97 && code <= 122) ||
-      (code >= 48 && code <= 57) ||
-      c === '*' ||
-      c === '-' ||
-      c === '.' ||
-      c === '_'
-    ) {
-      result += c;
-    } else if (code === 32) {
-      result += '+';
-    } else {
-      let cp = code;
-      if (code >= 55296 && code <= 56319 && i + 1 < str.length) {
-        const lo = str.charCodeAt(i + 1);
-        if (lo >= 56320 && lo <= 57343) {
-          cp = 65536 + ((code - 55296) << 10) + (lo - 56320);
-          i++;
-        }
-      }
-      const bytes: number[] = [];
-      _pushUTF8Bytes(bytes, cp);
-      for (const byte of bytes) result += '%' + _toHex2(byte);
-    }
-  }
-  return result;
-}
-function _pushUTF8Bytes(bytes: number[], cp: number): void {
-  if (cp < 128) {
-    bytes.push(cp);
-  } else if (cp < 2048) {
-    bytes.push(192 | (cp >> 6), 128 | (cp & 63));
-  } else if (cp < 65536) {
-    bytes.push(224 | (cp >> 12), 128 | ((cp >> 6) & 63), 128 | (cp & 63));
-  } else {
-    bytes.push(240 | (cp >> 18), 128 | ((cp >> 12) & 63), 128 | ((cp >> 6) & 63), 128 | (cp & 63));
-  }
-}
-function _utf8DecodeReplacement(bytes: number[]): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; ) {
-    const b0 = bytes[i++]!;
-    if (b0 < 128) {
-      out += String.fromCharCode(b0);
-      continue;
-    }
-    let needed = 0;
-    let cp = 0;
-    let min = 0;
-    let max = 1114111;
-    if (b0 >= 194 && b0 <= 223) {
-      needed = 1;
-      cp = b0 & 31;
-      min = 128;
-    } else if (b0 >= 224 && b0 <= 239) {
-      needed = 2;
-      cp = b0 & 15;
-      min = 2048;
-    } else if (b0 >= 240 && b0 <= 244) {
-      needed = 3;
-      cp = b0 & 7;
-      min = 65536;
-      max = 1114111;
-    } else {
-      out += '�';
-      continue;
-    }
-    const start = i;
-    let valid = true;
-    for (let j = 0; j < needed; j++) {
-      const b = bytes[i];
-      if (b === undefined || b < 128 || b > 191) {
-        valid = false;
-        break;
-      }
-      cp = (cp << 6) | (b & 63);
-      i++;
-    }
-    if (!valid || cp < min || cp > max || (cp >= 55296 && cp <= 57343)) {
-      i = start;
-      out += '�';
-      continue;
-    }
-    out += String.fromCodePoint(cp);
-  }
-  return out;
-}
+
+/** Convert a JS string to USVString (replacing lone surrogates with U+FFFD). */
 function _toUSVString(value: unknown): string {
   const input = String(value);
-  let out = '';
-  for (let i = 0; i < input.length; i++) {
+  const len = input.length;
+  // Clean-ASCII / no-surrogate fast path.
+  let i = 0;
+  for (; i < len; i++) {
+    const c = input.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) break;
+  }
+  if (i === len) return input;
+
+  let out = input.slice(0, i);
+  for (; i < len; i++) {
     const code = input.charCodeAt(i);
-    if (code >= 55296 && code <= 56319) {
-      if (i + 1 < input.length) {
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
         const lo = input.charCodeAt(i + 1);
-        if (lo >= 56320 && lo <= 57343) {
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
           out += input[i]! + input[i + 1]!;
           i++;
           continue;
         }
       }
-      out += '�';
-    } else if (code >= 56320 && code <= 57343) {
-      out += '�';
+      out += '\ufffd';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\ufffd';
     } else {
       out += input[i]!;
     }
   }
   return out;
 }
-/**
- *  Decode an application/x-www-form-urlencoded string. */
-function _formDecode(str: string): string {
-  const input = String(str);
-  const bytes: number[] = [];
-  for (let i = 0; i < input.length; i++) {
-    const c = input[i]!;
-    if (c === '+') {
-      bytes.push(32);
+
+/** UTF-8 percent-encode `str` against a bitmask encode set (WHATWG §1.3). */
+function _utf8PercentEncode(str: string, mask: number): string {
+  const len = str.length;
+  let i = 0;
+  // Fast scan: return unchanged when all chars are clean ASCII outside `mask`.
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x80 || (_ASCII_ENC[code]! & mask) !== 0) break;
+  }
+  if (i === len) return str;
+
+  let result = str.slice(0, i);
+  let runStart = -1;
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80 && (_ASCII_ENC[code]! & mask) === 0) {
+      if (runStart < 0) runStart = i;
       continue;
     }
-    if (c === '%' && i + 2 < input.length && /^[0-9A-Fa-f]{2}$/.test(input.slice(i + 1, i + 3))) {
-      bytes.push(parseInt(input.slice(i + 1, i + 3), 16));
+    if (runStart >= 0) {
+      result += str.slice(runStart, i);
+      runStart = -1;
+    }
+    if (code < 0x80) {
+      result += _HEX_PCT[code]!;
+    } else {
+      let cp = code;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < len) {
+          const lo = str.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+            i++;
+          } else {
+            cp = 0xfffd;
+          }
+        } else {
+          cp = 0xfffd;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        cp = 0xfffd;
+      }
+      result += _pctEncodeCP(cp);
+    }
+  }
+  if (runStart >= 0) result += str.slice(runStart);
+  return result;
+}
+
+function _isAsciiHexDigit(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function _hexVal(code: number): number {
+  if (code <= 0x39) return code - 0x30;
+  if (code <= 0x46) return code - 0x37;
+  return code - 0x57;
+}
+
+function _isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function _isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function _isAsciiAlnum(code: number): boolean {
+  return _isAsciiAlpha(code) || _isAsciiDigit(code);
+}
+
+function _pushUTF8Bytes(bytes: number[], cp: number): void {
+  if (cp < 0x80) {
+    bytes.push(cp);
+  } else if (cp < 0x800) {
+    bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+  } else if (cp < 0x10000) {
+    bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  } else {
+    bytes.push(
+      0xf0 | (cp >> 18),
+      0x80 | ((cp >> 12) & 0x3f),
+      0x80 | ((cp >> 6) & 0x3f),
+      0x80 | (cp & 0x3f),
+    );
+  }
+}
+
+function _utf8DecodeReplacement(bytes: readonly number[]): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i++]!;
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      continue;
+    }
+    let needed = 0;
+    let cp = 0;
+    let min = 0;
+    let max = 0x10ffff;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      needed = 1;
+      cp = b0 & 0x1f;
+      min = 0x80;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      needed = 2;
+      cp = b0 & 0x0f;
+      min = 0x800;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      needed = 3;
+      cp = b0 & 0x07;
+      min = 0x10000;
+      max = 0x10ffff;
+    } else {
+      out += '\ufffd';
+      continue;
+    }
+    const start = i;
+    let valid = true;
+    for (let j = 0; j < needed; j++) {
+      const b = bytes[i];
+      if (b === undefined || b < 0x80 || b > 0xbf) {
+        valid = false;
+        break;
+      }
+      cp = (cp << 6) | (b & 0x3f);
+      i++;
+    }
+    if (!valid || cp < min || cp > max || (cp >= 0xd800 && cp <= 0xdfff)) {
+      i = start;
+      out += '\ufffd';
+      continue;
+    }
+    out += String.fromCodePoint(cp);
+  }
+  return out;
+}
+
+/** WHATWG §1.3 UTF-8 decode without BOM of percent-decoding of input. */
+function _percentDecodeUtf8(input: string): string {
+  // Fast path: pure ASCII with no '%' returns unchanged.
+  let hasSpecial = false;
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code === 0x25 || code >= 0x80) {
+      hasSpecial = true;
+      break;
+    }
+  }
+  if (!hasSpecial) return input;
+
+  const bytes: number[] = [];
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (
+      code === 0x25 &&
+      i + 2 < input.length &&
+      _isAsciiHexDigit(input.charCodeAt(i + 1)) &&
+      _isAsciiHexDigit(input.charCodeAt(i + 2))
+    ) {
+      bytes.push((_hexVal(input.charCodeAt(i + 1)) << 4) | _hexVal(input.charCodeAt(i + 2)));
       i += 2;
       continue;
     }
-    let cp = input.charCodeAt(i);
-    if (cp >= 55296 && cp <= 56319 && i + 1 < input.length) {
-      const lo = input.charCodeAt(i + 1);
-      if (lo >= 56320 && lo <= 57343) {
-        cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
-        i++;
+    let cp = code;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < input.length) {
+        const lo = input.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
       } else {
-        cp = 65533;
+        cp = 0xfffd;
       }
-    } else if (cp >= 56320 && cp <= 57343) {
-      cp = 65533;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      cp = 0xfffd;
     }
     _pushUTF8Bytes(bytes, cp);
   }
   return _utf8DecodeReplacement(bytes);
 }
-/**
- *  Parse a query string into [[name, value], ...] pairs. */
+
+// ---------------------------------------------------------------------------
+// application/x-www-form-urlencoded encoding (used by URLSearchParams)
+// ---------------------------------------------------------------------------
+
+function _formEncode(str: string): string {
+  const len = str.length;
+  let i = 0;
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x80 || (_ASCII_ENC[code]! & ENC_FORM_SAFE) === 0) break;
+  }
+  if (i === len) return str;
+
+  let result = str.slice(0, i);
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80 && (_ASCII_ENC[code]! & ENC_FORM_SAFE) !== 0) {
+      result += str[i]!;
+    } else if (code === 0x20) {
+      result += '+';
+    } else if (code < 0x80) {
+      result += _HEX_PCT[code]!;
+    } else {
+      let cp = code;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < len) {
+          const lo = str.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+            i++;
+          } else {
+            cp = 0xfffd;
+          }
+        } else {
+          cp = 0xfffd;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        cp = 0xfffd;
+      }
+      result += _pctEncodeCP(cp);
+    }
+  }
+  return result;
+}
+
+function _formDecode(str: string): string {
+  const len = str.length;
+  let hasSpecial = false;
+  for (let i = 0; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 0x2b || code === 0x25 || code >= 0x80) {
+      hasSpecial = true;
+      break;
+    }
+  }
+  if (!hasSpecial) return str;
+
+  const bytes: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 0x2b) {
+      bytes.push(0x20);
+      continue;
+    }
+    if (
+      code === 0x25 &&
+      i + 2 < len &&
+      _isAsciiHexDigit(str.charCodeAt(i + 1)) &&
+      _isAsciiHexDigit(str.charCodeAt(i + 2))
+    ) {
+      bytes.push((_hexVal(str.charCodeAt(i + 1)) << 4) | _hexVal(str.charCodeAt(i + 2)));
+      i += 2;
+      continue;
+    }
+    let cp = code;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const lo = str.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    _pushUTF8Bytes(bytes, cp);
+  }
+  return _utf8DecodeReplacement(bytes);
+}
+
 function _parseQueryString(qs: string, stripLeadingQuestion = true): [string, string][] {
   const list: [string, string][] = [];
   if (!qs) return list;
-  if (stripLeadingQuestion && qs.startsWith('?')) qs = qs.slice(1);
-  for (const part of qs.split('&')) {
-    if (part === '') continue;
-    const eqIdx = part.indexOf('=');
-    if (eqIdx >= 0) {
-      list.push([_formDecode(part.slice(0, eqIdx)), _formDecode(part.slice(eqIdx + 1))]);
-    } else {
-      list.push([_formDecode(part), '']);
+  let start = stripLeadingQuestion && qs.charCodeAt(0) === 0x3f ? 1 : 0;
+  const len = qs.length;
+  while (start < len) {
+    let amp = qs.indexOf('&', start);
+    if (amp < 0) amp = len;
+    if (amp > start) {
+      const part = qs.slice(start, amp);
+      const eqIdx = part.indexOf('=');
+      if (eqIdx >= 0) {
+        list.push([_formDecode(part.slice(0, eqIdx)), _formDecode(part.slice(eqIdx + 1))]);
+      } else {
+        list.push([_formDecode(part), '']);
+      }
     }
+    start = amp + 1;
   }
   return list;
 }
+
+// ---------------------------------------------------------------------------
+// Internal URL <-> URLSearchParams sync hook (keeps prototype clean for WebIDL)
+// ---------------------------------------------------------------------------
+
+interface _PendingParamsAttach {
+  onUpdate: (serialized: string) => void;
+  setSync: (sync: (query: string) => void) => void;
+}
+
+let _pendingParamsAttach: _PendingParamsAttach | null = null;
+
+const _IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+const _URLSearchParamsIteratorPrototype = Object.create(_IteratorPrototype);
+Object.defineProperty(_URLSearchParamsIteratorPrototype, Symbol.toStringTag, {
+  value: 'URLSearchParams Iterator',
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+
+function _createParamsIterator<T>(next: () => IteratorResult<T>): IterableIterator<T> {
+  const iter = Object.create(_URLSearchParamsIteratorPrototype);
+  iter.next = next;
+  return iter;
+}
+
 // ---------------------------------------------------------------------------
 // URLSearchParams
 // ---------------------------------------------------------------------------
+
 /**
  * WHATWG `URLSearchParams` global — an ordered multimap of query parameters.
  *
  * Entries are name/value string pairs; duplicate names are allowed and
  * insertion order is preserved. Serialization uses
- * application/x-www-form-urlencoded encoding (spaces become `+`), which is
- * what HTML form submission and query strings use — it is not the same as
- * URL percent-encoding.
+ * `application/x-www-form-urlencoded` encoding (spaces become `+`).
  *
- * Instances work standalone, but when obtained through `url.searchParams`
- * they are live: every mutation writes the re-serialized query string back
- * into the owning URL, and setting `url.search` resynchronizes the params.
- * Iterators are also live — entries appended during traversal are observed,
- * and deleting the current entry shifts what the iterator sees next.
+ * When obtained through `url.searchParams`, mutations synchronize back to the
+ * owning `URL` and `url.search` / `url.href` assignments resynchronize the
+ * entry list.
  *
  * ```ts no_run
  * // URLSearchParams is available via globalThis
@@ -484,50 +643,15 @@ function _parseQueryString(qs: string, stripLeadingQuestion = true): [string, st
  * params.getAll('a');     // ['1', '2']
  * params.set('a', '3');   // collapses duplicates, keeps first position
  * params.toString();      // 'a=3&b=hello+world'
- *
- * // Live view attached to a URL
- * const url = new URL('https://example.com/search');
- * url.searchParams.set('q', 'fino runtime');
- * url.href; // 'https://example.com/search?q=fino+runtime'
  * ```
  */
 export class URLSearchParams {
-  /**
-   * Ordered entry list of decoded [name, value] pairs.
-   *
-   * Duplicates and insertion order are preserved. Iterators read this array
-   * live by index, which is what makes mutation-during-iteration observable.
-   *
-   * @internal
-   */
   #list: [string, string][];
-  /**
-   * Callback invoked with the serialized query string after each mutation.
-   *
-   * Set by URL when it creates its attached `searchParams` instance; the
-   * callback writes the new query string back into the URL's state. `null`
-   * for standalone instances, in which case mutations notify nothing.
-   *
-   * @internal
-   */
   #onUpdate: ((qs: string) => void) | null;
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new URLSearchParams()); // "[object URLSearchParams]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'URLSearchParams';
-  }
+
   /**
    * Create URLSearchParams from a query string, another URLSearchParams,
-   * entries, or a record.
-   *
-   * String input may start with "?". Object input uses own enumerable string
-   * keys. The onUpdate callback is internal and lets URL.searchParams update
-   * its owning URL.
+   * entries iterable, or record object.
    *
    * ```typescript no_run
    * const params = new URLSearchParams('a=1&b=hello+world');
@@ -535,13 +659,21 @@ export class URLSearchParams {
    * ```
    */
   constructor(
-    init?: string | URLSearchParams | [string, string][] | Record<string, string> | null,
-    onUpdate: ((qs: string) => void) | null = null,
+    init: string | URLSearchParams | [string, string][] | Record<string, string> | null = '',
   ) {
     this.#list = [];
-    this.#onUpdate = onUpdate;
-    if (init == null) return;
-    if (typeof init === 'object' && init !== null && Symbol.iterator in init) {
+    if (_pendingParamsAttach !== null) {
+      const attach = _pendingParamsAttach;
+      _pendingParamsAttach = null;
+      this.#onUpdate = attach.onUpdate;
+      attach.setSync((query: string) => {
+        this.#list = _parseQueryString(query, false);
+      });
+      return;
+    }
+    this.#onUpdate = null;
+    if (init === '' || init == null) return;
+    if (typeof init === 'object' && Symbol.iterator in init) {
       for (const pair of init as Iterable<unknown>) {
         if (
           typeof pair === 'string' ||
@@ -552,11 +684,12 @@ export class URLSearchParams {
           throw new TypeError('URLSearchParams: each entry must be iterable');
         }
         const values = Array.from(pair as Iterable<unknown>);
-        if (values.length !== 2)
+        if (values.length !== 2) {
           throw new TypeError('URLSearchParams: each entry must have exactly two elements');
+        }
         this.#list.push([_toUSVString(values[0]), _toUSVString(values[1])]);
       }
-    } else if ((typeof init === 'object' && init !== null) || typeof init === 'function') {
+    } else if (typeof init === 'object' || typeof init === 'function') {
       const seen = new Map<string, number>();
       const record = init as Record<string, unknown>;
       for (const key of Object.keys(record)) {
@@ -571,9 +704,10 @@ export class URLSearchParams {
         }
       }
     } else {
-      this.#list = _parseQueryString(String(init));
+      this.#list = _parseQueryString(_toUSVString(init));
     }
   }
+
   /**
    * Number of stored entries, including duplicates.
    *
@@ -582,14 +716,12 @@ export class URLSearchParams {
    * params.size; // 2
    * ```
    */
-  get size() {
+  get size(): number {
     return this.#list.length;
   }
+
   /**
    * Append a new name/value pair and preserve existing entries.
-   *
-   * Names and values are string-coerced. Attached URLs are updated after the
-   * mutation.
    *
    * ```typescript no_run
    * const params = new URLSearchParams();
@@ -598,14 +730,15 @@ export class URLSearchParams {
    * ```
    */
   append(name: string, value: string): void {
-    this.#list.push([String(name), String(value)]);
+    if (arguments.length < 2) {
+      throw new TypeError('URLSearchParams.append requires 2 arguments');
+    }
+    this.#list.push([_toUSVString(name), _toUSVString(value)]);
     this.#notifyURL();
   }
+
   /**
    * Remove entries by name and optional value.
-   *
-   * When value is omitted, all entries with the name are removed. When value is
-   * provided, only exact name/value pairs are removed.
    *
    * ```typescript no_run
    * const params = new URLSearchParams('a=1&a=2');
@@ -614,11 +747,14 @@ export class URLSearchParams {
    * ```
    */
   delete(name: string, value?: string): void {
-    name = String(name);
-    const val = value === undefined ? undefined : String(value);
+    if (arguments.length < 1) {
+      throw new TypeError('URLSearchParams.delete requires at least 1 argument');
+    }
+    const targetName = _toUSVString(name);
+    const targetVal = value === undefined ? undefined : _toUSVString(value);
     for (let i = 0; i < this.#list.length; ) {
       const entry = this.#list[i]!;
-      if (entry[0] === name && (val === undefined || entry[1] === val)) {
+      if (entry[0] === targetName && (targetVal === undefined || entry[1] === targetVal)) {
         this.#list.splice(i, 1);
       } else {
         i++;
@@ -626,6 +762,7 @@ export class URLSearchParams {
     }
     this.#notifyURL();
   }
+
   /**
    * Return the first value for name, or null when absent.
    *
@@ -634,35 +771,37 @@ export class URLSearchParams {
    * ```
    */
   get(name: string): string | null {
-    name = String(name);
+    if (arguments.length < 1) {
+      throw new TypeError('URLSearchParams.get requires 1 argument');
+    }
+    const targetName = _toUSVString(name);
     for (const entry of this.#list) {
-      if (entry[0] === name) return entry[1];
+      if (entry[0] === targetName) return entry[1];
     }
     return null;
   }
+
   /**
    * Return all values for name in insertion order.
-   *
-   * The returned array is new and can be mutated by the caller.
    *
    * ```typescript no_run
    * new URLSearchParams('a=1&a=2').getAll('a'); // ["1", "2"]
    * ```
    */
   getAll(name: string): string[] {
-    name = String(name);
-    return this.#list
-      .filter(function (e) {
-        return e[0] === name;
-      })
-      .map(function (e) {
-        return e[1];
-      });
+    if (arguments.length < 1) {
+      throw new TypeError('URLSearchParams.getAll requires 1 argument');
+    }
+    const targetName = _toUSVString(name);
+    const out: string[] = [];
+    for (const entry of this.#list) {
+      if (entry[0] === targetName) out.push(entry[1]);
+    }
+    return out;
   }
+
   /**
    * Return true if a matching entry exists.
-   *
-   * With a value argument, both name and value must match.
    *
    * ```typescript no_run
    * const params = new URLSearchParams('a=1');
@@ -670,22 +809,25 @@ export class URLSearchParams {
    * ```
    */
   has(name: string, value?: string): boolean {
-    name = String(name);
-    if (value !== undefined) {
-      const val = String(value);
-      return this.#list.some(function (e) {
-        return e[0] === name && e[1] === val;
-      });
+    if (arguments.length < 1) {
+      throw new TypeError('URLSearchParams.has requires at least 1 argument');
     }
-    return this.#list.some(function (e) {
-      return e[0] === name;
-    });
+    const targetName = _toUSVString(name);
+    if (value !== undefined) {
+      const targetVal = _toUSVString(value);
+      for (const entry of this.#list) {
+        if (entry[0] === targetName && entry[1] === targetVal) return true;
+      }
+      return false;
+    }
+    for (const entry of this.#list) {
+      if (entry[0] === targetName) return true;
+    }
+    return false;
   }
+
   /**
-   * Set the value for a name (removes existing entries for that name).
-   *
-   * If the name exists, the first occurrence is replaced and later duplicates
-   * are removed. Otherwise, a new entry is appended.
+   * Set the value for a name (replaces first occurrence and removes duplicates).
    *
    * ```typescript no_run
    * const params = new URLSearchParams('a=1&a=2');
@@ -694,28 +836,32 @@ export class URLSearchParams {
    * ```
    */
   set(name: string, value: string): void {
-    name = String(name);
-    value = String(value);
+    if (arguments.length < 2) {
+      throw new TypeError('URLSearchParams.set requires 2 arguments');
+    }
+    const targetName = _toUSVString(name);
+    const targetVal = _toUSVString(value);
     let replaced = false;
-    const next: [string, string][] = [];
-    for (const entry of this.#list) {
-      if (entry[0] === name) {
+    for (let i = 0; i < this.#list.length; ) {
+      const entry = this.#list[i]!;
+      if (entry[0] === targetName) {
         if (!replaced) {
-          next.push([name, value]);
+          entry[1] = targetVal;
           replaced = true;
+          i++;
+        } else {
+          this.#list.splice(i, 1);
         }
       } else {
-        next.push(entry);
+        i++;
       }
     }
-    if (!replaced) next.push([name, value]);
-    this.#list = next;
+    if (!replaced) this.#list.push([targetName, targetVal]);
     this.#notifyURL();
   }
+
   /**
-   * Sort entries by name using string comparison.
-   *
-   * Equal names preserve their relative order. Attached URLs are updated.
+   * Sort entries by name in UTF-16 code-unit order, preserving relative order.
    *
    * ```typescript no_run
    * const params = new URLSearchParams('b=2&a=1');
@@ -723,59 +869,50 @@ export class URLSearchParams {
    * params.toString(); // "a=1&b=2"
    * ```
    */
-  sort() {
-    this.#list.sort(function (a, b) {
-      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
-    });
+  sort(): void {
+    this.#list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     this.#notifyURL();
   }
+
   /**
    * Serialize entries as application/x-www-form-urlencoded.
-   *
-   * Spaces become "+", duplicate names are preserved, and the output does not
-   * include a leading question mark.
    *
    * ```typescript no_run
    * new URLSearchParams({ q: 'hello world' }).toString(); // "q=hello+world"
    * ```
    */
-  toString() {
-    return this.#list
-      .map(function (e) {
-        return _formEncode(e[0]) + '=' + _formEncode(e[1]);
-      })
-      .join('&');
+  toString(): string {
+    const list = this.#list;
+    const len = list.length;
+    if (len === 0) return '';
+    let out = _formEncode(list[0]![0]) + '=' + _formEncode(list[0]![1]);
+    for (let i = 1; i < len; i++) {
+      const entry = list[i]!;
+      out += '&' + _formEncode(entry[0]) + '=' + _formEncode(entry[1]);
+    }
+    return out;
   }
+
   /**
-   * Iterate over [name, value] pairs.
-   *
-   * The iterator is live: entries appended during traversal can be observed by
-   * the same iterator, matching URLSearchParams iteration semantics.
+   * Iterate over `[name, value]` pairs.
    *
    * ```typescript no_run
    * [...new URLSearchParams('a=1').entries()]; // [["a", "1"]]
    * ```
    */
-  entries() {
-    const params = this;
+  entries(): IterableIterator<[string, string]> {
+    const self = this;
     let index = 0;
-    return {
-      next(): IteratorResult<[string, string]> {
-        if (index >= params.#list.length)
-          return {
-            done: true,
-            value: undefined as any,
-          };
-        return {
-          done: false,
-          value: params.#list[index++]!,
-        };
-      },
-      [Symbol.iterator]() {
-        return this;
-      },
-    };
+    return _createParamsIterator(() => {
+      const list = self.#list;
+      if (index >= list.length) {
+        return { done: true, value: undefined as unknown as [string, string] };
+      }
+      const entry = list[index++]!;
+      return { done: false, value: [entry[0], entry[1]] };
+    });
   }
+
   /**
    * Iterate over names in insertion order.
    *
@@ -783,26 +920,18 @@ export class URLSearchParams {
    * [...new URLSearchParams('a=1').keys()]; // ["a"]
    * ```
    */
-  keys() {
-    const iter = this.entries();
-    return {
-      next(): IteratorResult<string> {
-        const entry = iter.next();
-        return entry.done
-          ? {
-              done: true,
-              value: undefined as any,
-            }
-          : {
-              done: false,
-              value: entry.value[0],
-            };
-      },
-      [Symbol.iterator]() {
-        return this;
-      },
-    };
+  keys(): IterableIterator<string> {
+    const self = this;
+    let index = 0;
+    return _createParamsIterator(() => {
+      const list = self.#list;
+      if (index >= list.length) {
+        return { done: true, value: undefined as unknown as string };
+      }
+      return { done: false, value: list[index++]![0] };
+    });
   }
+
   /**
    * Iterate over values in insertion order.
    *
@@ -810,30 +939,20 @@ export class URLSearchParams {
    * [...new URLSearchParams('a=1').values()]; // ["1"]
    * ```
    */
-  values() {
-    const iter = this.entries();
-    return {
-      next(): IteratorResult<string> {
-        const entry = iter.next();
-        return entry.done
-          ? {
-              done: true,
-              value: undefined as any,
-            }
-          : {
-              done: false,
-              value: entry.value[1],
-            };
-      },
-      [Symbol.iterator]() {
-        return this;
-      },
-    };
+  values(): IterableIterator<string> {
+    const self = this;
+    let index = 0;
+    return _createParamsIterator(() => {
+      const list = self.#list;
+      if (index >= list.length) {
+        return { done: true, value: undefined as unknown as string };
+      }
+      return { done: false, value: list[index++]![1] };
+    });
   }
+
   /**
-   * Call callback for each [name, value] pair.
-   *
-   * Callback arguments are value, name, and this URLSearchParams object.
+   * Call callback for each `[name, value]` pair.
    *
    * ```typescript no_run
    * const params = new URLSearchParams('a=1');
@@ -844,414 +963,1071 @@ export class URLSearchParams {
     callback: (value: string, name: string, parent: URLSearchParams) => void,
     thisArg?: unknown,
   ): void {
-    for (const entry of this.#list) {
+    if (arguments.length < 1 || typeof callback !== 'function') {
+      throw new TypeError('URLSearchParams.forEach requires a callback function');
+    }
+    for (let i = 0; i < this.#list.length; i++) {
+      const entry = this.#list[i]!;
       callback.call(thisArg, entry[1], entry[0], this);
     }
   }
-  /**
-   * Default iterator over [name, value] pairs.
-   *
-   * ```typescript no_run
-   * for (const [name, value] of new URLSearchParams('a=1')) console.log(name, value);
-   * ```
-   */
-  [Symbol.iterator]() {
-    return this.entries();
-  }
-  /**
-   * Replace the entry list from a raw query string.
-   *
-   * This internal hook is the URL-to-params direction of the sync: URL calls
-   * it from its constructor, its `href` setter, and its `search` setter. The
-   * input must not carry a leading question mark (URL strips it first — a
-   * leading `?` here would become part of the first name). Does not call
-   * onUpdate, so it never loops back into the owning URL.
-   *
-   * ```ts no_run
-   * const params = new URLSearchParams();
-   * params.setQuery('a=1');
-   * params.get('a'); // "1"
-   * ```
-   *
-   * @internal
-   */
-  setQuery(str: string): void {
-    this.#list = _parseQueryString(str, false);
-  }
-  /**
-   * Push the serialized query string to the attached URL, if any.
-   *
-   * Called after every mutating method (`append`, `delete`, `set`, `sort`).
-   * `setQuery` deliberately does not call this, since it is the URL-to-params
-   * direction of the sync and notifying back would loop.
-   *
-   * @internal
-   */
-  #notifyURL() {
-    if (this.#onUpdate) this.#onUpdate(this.toString());
+
+  declare [Symbol.iterator]: () => IterableIterator<[string, string]>;
+
+  #notifyURL(): void {
+    if (this.#onUpdate !== null) this.#onUpdate(this.toString());
   }
 }
+
+// Per WebIDL iterable<USVString, USVString>, [Symbol.iterator] === entries.
+Object.defineProperty(URLSearchParams.prototype, Symbol.iterator, {
+  value: URLSearchParams.prototype.entries,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+patchWebIdlInterface(URLSearchParams, {
+  tag: 'URLSearchParams',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'size',
+    'append',
+    'delete',
+    'get',
+    'getAll',
+    'has',
+    'set',
+    'sort',
+    'toString',
+    'entries',
+    'keys',
+    'values',
+    'forEach',
+  ],
+  memberLengths: {
+    append: 2,
+    delete: 1,
+    get: 1,
+    getAll: 1,
+    has: 1,
+    set: 2,
+    sort: 0,
+    toString: 0,
+    entries: 0,
+    keys: 0,
+    values: 0,
+    forEach: 1,
+  },
+});
+
 // ---------------------------------------------------------------------------
-// URL parsing internals
+// WHATWG URL §3.5 Host, IPv4, IPv6, and Opaque-Host Parsers
 // ---------------------------------------------------------------------------
-/**
- *  Default ports for special schemes (value is string for direct comparison). */
-const _DEFAULT_PORTS: Record<string, string> = {
-  http: '80',
-  https: '443',
-  ws: '80',
-  wss: '443',
-  ftp: '21',
-};
-function _isSpecialScheme(scheme: string): boolean {
-  return (
-    scheme === 'http' ||
-    scheme === 'https' ||
-    scheme === 'ws' ||
-    scheme === 'wss' ||
-    scheme === 'ftp' ||
-    scheme === 'file'
-  );
-}
-function _normalizeDomain(host: string): string {
-  return domainToAscii(host, { lowercaseAscii: true });
-}
-function _parseIPv4Number(part: string): number | null {
-  if (part === '') return null;
+
+/** WHATWG §3.5 IPv4 number parser. Returns non-negative number (capped at 2^32) or null. */
+function _parseIPv4Number(input: string): number | null {
+  if (input.length === 0) return null;
   let radix = 10;
-  let digits = part;
-  if (digits.length >= 2 && digits[0] === '0' && (digits[1] === 'x' || digits[1] === 'X')) {
+  let start = 0;
+  if (
+    input.length >= 2 &&
+    input.charCodeAt(0) === 0x30 &&
+    (input.charCodeAt(1) === 0x78 || input.charCodeAt(1) === 0x58)
+  ) {
     radix = 16;
-    digits = digits.slice(2);
-  } else if (digits.length >= 2 && digits[0] === '0') {
+    start = 2;
+  } else if (input.length >= 2 && input.charCodeAt(0) === 0x30) {
     radix = 8;
-    digits = digits.slice(1);
+    start = 1;
   }
-  const pattern = radix === 16 ? /^[0-9a-fA-F]+$/ : radix === 8 ? /^[0-7]*$/ : /^[0-9]+$/;
-  if (!pattern.test(digits)) return null;
-  return parseInt(digits || '0', radix);
+  if (start === input.length) return 0;
+
+  let value = 0;
+  const CAP = 0x100000000; // 2^32 (anything >= 2^32 fails IPv4 bounds)
+  for (let i = start; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    let digit: number;
+    if (radix === 10) {
+      if (c < 0x30 || c > 0x39) return null;
+      digit = c - 0x30;
+    } else if (radix === 8) {
+      if (c < 0x30 || c > 0x37) return null;
+      digit = c - 0x30;
+    } else {
+      if (!_isAsciiHexDigit(c)) return null;
+      digit = _hexVal(c);
+    }
+    if (value < CAP) {
+      value = value * radix + digit;
+      if (value > CAP) value = CAP;
+    }
+  }
+  return value;
 }
-function _normalizeIPv4(host: string): string | null {
-  if (!/^[0-9A-Fa-fxX.]+$/.test(host)) return null;
-  const parts = host.split('.');
-  if (parts.length > 4 || parts.some((part) => part === '')) return null;
+
+/** WHATWG §3.5 ends in a number checker. */
+function _endsInANumber(input: string): boolean {
+  const parts = input.split('.');
+  if (parts[parts.length - 1] === '') {
+    if (parts.length === 1) return false;
+    parts.pop();
+  }
+  const last = parts[parts.length - 1]!;
+  if (last.length > 0) {
+    let allDigits = true;
+    for (let i = 0; i < last.length; i++) {
+      if (!_isAsciiDigit(last.charCodeAt(i))) {
+        allDigits = false;
+        break;
+      }
+    }
+    if (allDigits) return true;
+  }
+  return _parseIPv4Number(last) !== null;
+}
+
+/** WHATWG §3.5 IPv4 parser & serializer. */
+function _parseIPv4(input: string): string | null {
+  const parts = input.split('.');
+  if (parts[parts.length - 1] === '') {
+    if (parts.length > 1) parts.pop();
+  }
+  if (parts.length > 4) return null;
   const numbers: number[] = [];
-  for (const part of parts) {
-    const n = _parseIPv4Number(part);
+  for (let i = 0; i < parts.length; i++) {
+    const n = _parseIPv4Number(parts[i]!);
     if (n === null) return null;
     numbers.push(n);
   }
-  for (let i = 0; i < numbers.length - 1; i++) {
+  const count = numbers.length;
+  for (let i = 0; i < count - 1; i++) {
     if (numbers[i]! > 255) return null;
   }
-  const last = numbers[numbers.length - 1]!;
-  if (last > Math.pow(256, 5 - numbers.length) - 1) return null;
-  let value = last;
-  for (let i = 0; i < numbers.length - 1; i++) {
-    value += numbers[i]! * Math.pow(256, 3 - i);
+  const last = numbers[count - 1]!;
+  if (last >= Math.pow(256, 5 - count)) return null;
+
+  let ipv4 = last;
+  for (let i = 0; i < count - 1; i++) {
+    ipv4 += numbers[i]! * Math.pow(256, 3 - i);
   }
-  return [
-    Math.floor(value / 16777216) & 255,
-    Math.floor(value / 65536) & 255,
-    Math.floor(value / 256) & 255,
-    value & 255,
-  ].join('.');
+  return `${(ipv4 >>> 24) & 255}.${(ipv4 >>> 16) & 255}.${(ipv4 >>> 8) & 255}.${ipv4 & 255}`;
 }
-function _normalizeHost(host: string, scheme: string): string {
-  if (scheme === 'file' && host.toLowerCase() === 'localhost') return '';
-  if (_isSpecialScheme(scheme)) {
-    const ipv4 = _normalizeIPv4(host);
-    if (ipv4 !== null) return ipv4;
+
+/** WHATWG §3.5 IPv6 parser & serializer (including IPv4-embedded IPv6). */
+function _parseIPv6(input: string): string | null {
+  const address = [0, 0, 0, 0, 0, 0, 0, 0];
+  let pieceIndex = 0;
+  let compress: number | null = null;
+  let pointer = 0;
+  const len = input.length;
+
+  if (pointer < len && input.charCodeAt(pointer) === 0x3a) {
+    if (pointer + 1 >= len || input.charCodeAt(pointer + 1) !== 0x3a) return null;
+    pointer += 2;
+    pieceIndex++;
+    compress = pieceIndex;
   }
-  return _normalizeDomain(host);
-}
-function _normalizeHostSetterValue(host: string, scheme: string): string | null {
-  if (host.includes('\0')) return null;
-  if (_isSpecialScheme(scheme)) {
-    if (/[\x01-\x20\x7f]/.test(host)) return null;
-    return _normalizeHost(host, scheme);
+
+  while (pointer < len) {
+    if (pieceIndex === 8) return null;
+    if (input.charCodeAt(pointer) === 0x3a) {
+      if (compress !== null) return null;
+      pointer++;
+      pieceIndex++;
+      compress = pieceIndex;
+      continue;
+    }
+
+    let value = 0;
+    let length = 0;
+    while (length < 4 && pointer < len && _isAsciiHexDigit(input.charCodeAt(pointer))) {
+      value = (value << 4) | _hexVal(input.charCodeAt(pointer));
+      pointer++;
+      length++;
+    }
+
+    if (pointer < len && input.charCodeAt(pointer) === 0x2e) {
+      // IPv4-embedded IPv6 tail.
+      if (length === 0) return null;
+      pointer -= length;
+      if (pieceIndex > 6) return null;
+      let numbersSeen = 0;
+      while (pointer < len) {
+        let ipv4Piece: number | null = null;
+        if (numbersSeen > 0) {
+          if (input.charCodeAt(pointer) === 0x2e && numbersSeen < 4) {
+            pointer++;
+          } else {
+            return null;
+          }
+        }
+        if (pointer >= len || !_isAsciiDigit(input.charCodeAt(pointer))) return null;
+        while (pointer < len && _isAsciiDigit(input.charCodeAt(pointer))) {
+          const num = input.charCodeAt(pointer) - 0x30;
+          if (ipv4Piece === null) {
+            ipv4Piece = num;
+          } else if (ipv4Piece === 0) {
+            return null;
+          } else {
+            ipv4Piece = ipv4Piece * 10 + num;
+          }
+          if (ipv4Piece > 255) return null;
+          pointer++;
+        }
+        address[pieceIndex] = address[pieceIndex]! * 256 + ipv4Piece!;
+        numbersSeen++;
+        if (numbersSeen === 2 || numbersSeen === 4) pieceIndex++;
+      }
+      if (numbersSeen !== 4) return null;
+      break;
+    } else if (pointer < len && input.charCodeAt(pointer) === 0x3a) {
+      pointer++;
+      if (pointer === len) return null;
+    } else if (pointer < len) {
+      return null;
+    }
+
+    address[pieceIndex] = value;
+    pieceIndex++;
   }
-  return _percentEncode(host.toLowerCase(), '');
-}
-function _normalizeIPv6(host: string): string | null {
-  const inner = host.slice(1, -1).toLowerCase();
-  if (!inner) return null;
-  const pieces = inner.split('::');
-  if (pieces.length > 2) return null;
-  const parseSide = (side: string): number[] => {
-    if (side === '') return [];
-    return side.split(':').map((part) => {
-      if (!/^[0-9a-f]{1,4}$/i.test(part)) return NaN;
-      return parseInt(part, 16);
-    });
-  };
-  const left = parseSide(pieces[0]!);
-  const right = pieces.length === 2 ? parseSide(pieces[1]!) : [];
-  if (left.some(Number.isNaN) || right.some(Number.isNaN)) return null;
-  const missing = pieces.length === 2 ? 8 - left.length - right.length : 0;
-  if (missing < 0 || (pieces.length === 1 && left.length !== 8)) return null;
-  const nums = [...left, ...Array(missing).fill(0), ...right];
-  if (nums.length !== 8) return null;
+
+  if (compress !== null) {
+    let swaps = pieceIndex - compress;
+    pieceIndex = 7;
+    while (pieceIndex !== 0 && swaps > 0) {
+      const swapIdx = compress + swaps - 1;
+      const tmp = address[pieceIndex]!;
+      address[pieceIndex] = address[swapIdx]!;
+      address[swapIdx] = tmp;
+      pieceIndex--;
+      swaps--;
+    }
+  } else if (pieceIndex !== 8) {
+    return null;
+  }
+
+  // WHATWG §3.5 IPv6 serializer: compress longest run of >= 2 zeros (first wins ties).
   let bestStart = -1;
-  let bestLen = 0;
-  for (let i = 0; i < nums.length; ) {
-    if (nums[i] !== 0) {
+  let bestLen = 1;
+  for (let i = 0; i < 8; ) {
+    if (address[i] !== 0) {
       i++;
       continue;
     }
     let j = i;
-    while (j < nums.length && nums[j] === 0) j++;
-    if (j - i > bestLen && j - i >= 2) {
+    while (j < 8 && address[j] === 0) j++;
+    if (j - i > bestLen) {
       bestStart = i;
       bestLen = j - i;
     }
     i = j;
   }
-  if (bestStart >= 0) {
-    const head = nums.slice(0, bestStart).map((n) => n.toString(16));
-    const tail = nums.slice(bestStart + bestLen).map((n) => n.toString(16));
-    return '[' + head.join(':') + '::' + tail.join(':') + ']';
+
+  let out = '[';
+  let ignore0 = false;
+  for (let i = 0; i < 8; i++) {
+    if (ignore0 && address[i] === 0) continue;
+    ignore0 = false;
+    if (bestStart === i) {
+      out += i === 0 ? '::' : ':';
+      ignore0 = true;
+      continue;
+    }
+    out += address[i]!.toString(16);
+    if (i !== 7) out += ':';
   }
-  return '[' + nums.map((n) => n.toString(16)).join(':') + ']';
+  return out + ']';
 }
+
+/** WHATWG §3.5 opaque-host parser. */
+function _parseOpaqueHost(input: string): string | null {
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x80 && _FORBIDDEN_HOST_CP[code] === 1) return null;
+  }
+  return _utf8PercentEncode(input, ENC_C0);
+}
+
+/** WHATWG §3.5 host parser. */
+function _parseHost(input: string, isOpaque: boolean): string | null {
+  if (input.length > 0 && input.charCodeAt(0) === 0x5b) {
+    if (input.charCodeAt(input.length - 1) !== 0x5d) return null;
+    return _parseIPv6(input.slice(1, -1));
+  }
+  if (isOpaque) return _parseOpaqueHost(input);
+
+  const domain = _percentDecodeUtf8(input);
+  const asciiDomain = tryDomainToAscii(domain, { lowercaseAscii: true });
+  if (asciiDomain === null || asciiDomain.length === 0) return null;
+
+  for (let i = 0; i < asciiDomain.length; i++) {
+    const code = asciiDomain.charCodeAt(i);
+    if (code >= 0x80 || _FORBIDDEN_DOMAIN_CP[code] === 1) return null;
+  }
+
+  if (_endsInANumber(asciiDomain)) {
+    return _parseIPv4(asciiDomain);
+  }
+  return asciiDomain;
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG URL §4.3 Basic URL Parser state machine
+// ---------------------------------------------------------------------------
+
+function _preprocessInput(raw: string, stripOuterC0AndSpace: boolean): string {
+  const usv = _toUSVString(raw);
+  let start = 0;
+  let end = usv.length;
+  if (stripOuterC0AndSpace) {
+    while (start < end && usv.charCodeAt(start) <= 0x20) start++;
+    while (end > start && usv.charCodeAt(end - 1) <= 0x20) end--;
+  }
+  // Fast scan for ASCII tab (0x09), LF (0x0A), CR (0x0D).
+  let i = start;
+  for (; i < end; i++) {
+    const c = usv.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a || c === 0x0d) break;
+  }
+  if (i === end) {
+    return start === 0 && end === usv.length ? usv : usv.slice(start, end);
+  }
+  let out = usv.slice(start, i);
+  let runStart = -1;
+  for (; i < end; i++) {
+    const c = usv.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a || c === 0x0d) {
+      if (runStart >= 0) {
+        out += usv.slice(runStart, i);
+        runStart = -1;
+      }
+    } else if (runStart < 0) {
+      runStart = i;
+    }
+  }
+  if (runStart >= 0) out += usv.slice(runStart, end);
+  return out;
+}
+
+function _isWindowsDriveLetter(str: string): boolean {
+  if (str.length !== 2) return false;
+  const c1 = str.charCodeAt(1);
+  return _isAsciiAlpha(str.charCodeAt(0)) && (c1 === 0x3a || c1 === 0x7c);
+}
+
+function _isNormalizedWindowsDriveLetter(str: string): boolean {
+  return str.length === 2 && _isAsciiAlpha(str.charCodeAt(0)) && str.charCodeAt(1) === 0x3a;
+}
+
+function _startsWithWindowsDriveLetter(input: string, idx: number): boolean {
+  const remaining = input.length - idx;
+  if (remaining < 2) return false;
+  const c0 = input.charCodeAt(idx);
+  const c1 = input.charCodeAt(idx + 1);
+  if (!_isAsciiAlpha(c0) || (c1 !== 0x3a && c1 !== 0x7c)) return false;
+  if (remaining === 2) return true;
+  const c2 = input.charCodeAt(idx + 2);
+  return c2 === 0x2f || c2 === 0x5c || c2 === 0x3f || c2 === 0x23;
+}
+
+function _isSingleDotSegment(seg: string): boolean {
+  if (seg === '.') return true;
+  return (
+    seg.length === 3 &&
+    seg.charCodeAt(0) === 0x25 &&
+    seg.charCodeAt(1) === 0x32 &&
+    (seg.charCodeAt(2) | 32) === 0x65
+  );
+}
+
+function _isDoubleDotSegment(seg: string): boolean {
+  if (seg === '..') return true;
+  const len = seg.length;
+  if (len === 4) {
+    if (seg.charCodeAt(0) === 0x2e) {
+      return (
+        seg.charCodeAt(1) === 0x25 &&
+        seg.charCodeAt(2) === 0x32 &&
+        (seg.charCodeAt(3) | 32) === 0x65
+      );
+    }
+    if (seg.charCodeAt(3) === 0x2e) {
+      return (
+        seg.charCodeAt(0) === 0x25 &&
+        seg.charCodeAt(1) === 0x32 &&
+        (seg.charCodeAt(2) | 32) === 0x65
+      );
+    }
+    return false;
+  }
+  if (len === 6) {
+    return (
+      seg.charCodeAt(0) === 0x25 &&
+      seg.charCodeAt(1) === 0x32 &&
+      (seg.charCodeAt(2) | 32) === 0x65 &&
+      seg.charCodeAt(3) === 0x25 &&
+      seg.charCodeAt(4) === 0x32 &&
+      (seg.charCodeAt(5) | 32) === 0x65
+    );
+  }
+  return false;
+}
+
+function _shortenPath(url: URLRecord): void {
+  const path = url.path as string[];
+  if (path.length === 0) return;
+  if (url.scheme === 'file' && path.length === 1 && _isNormalizedWindowsDriveLetter(path[0]!)) {
+    return;
+  }
+  path.pop();
+}
+
+function _includesCredentials(url: URLRecord): boolean {
+  return url.username.length > 0 || url.password.length > 0;
+}
+
+function _cannotHaveUsernamePasswordPort(url: URLRecord): boolean {
+  return url.host === null || url.host === '' || url.scheme === 'file';
+}
+
+function _stripTrailingOpaquePathSpaces(url: URLRecord): void {
+  if (typeof url.path !== 'string') return;
+  if (url.fragment !== null || url.query !== null) return;
+  let end = url.path.length;
+  while (end > 0 && url.path.charCodeAt(end - 1) === 0x20) end--;
+  if (end !== url.path.length) url.path = url.path.slice(0, end);
+}
+
 /**
- * Parse a URL string into a state object.
+ * WHATWG URL §4.3 Basic URL Parser.
  *
- * `base` is a previously parsed state object used to resolve relative
- * references; pass null to require an absolute URL. Returns null instead of
- * throwing when the input cannot be parsed, so callers choose the failure
- * behavior (the URL constructor throws, `URL.parse` returns null).
+ * When `url` and `stateOverride` are omitted, creates and returns a new
+ * `URLRecord` (or `null` on failure). When `url` and `stateOverride` are
+ * provided (for URL setters), mutates `url` in place and returns `url` on
+ * success or `null` on failure.
  */
-function _parseURL(input: string, base: URLState | null): URLState | null {
-  // Per WHATWG URL spec: strip leading/trailing C0 controls and space,
-  // then remove all ASCII tab (\x09) and newline (\x0A, \x0D) characters.
-  input = String(input)
-    .replace(/^[\x00-\x1f\x20]+|[\x00-\x1f\x20]+$/g, '')
-    .replace(/[\x09\x0a\x0d]/g, '');
-  // Check for a scheme.
-  const schemeEnd = input.indexOf(':');
-  const looksAbsolute =
-    schemeEnd > 0 && /^[a-zA-Z][a-zA-Z0-9+\-.]*$/.test(input.slice(0, schemeEnd));
-  if (!looksAbsolute) {
-    if (!base) return null;
-    return _resolveRelative(input, base);
-  }
-  const scheme = input.slice(0, schemeEnd).toLowerCase();
-  let rest = input.slice(schemeEnd + 1);
-  let username = '';
-  let password = '';
-  let host = '';
-  let port = '';
-  let pathname = '';
-  let search = '';
-  let hash = '';
-  let hasAuthority = false;
-  let opaquePath = false;
-  if (rest.startsWith('//')) {
-    hasAuthority = true;
-    rest = rest.slice(2);
-    // Fragment
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      hash = rest.slice(hashIdx + 1);
-      rest = rest.slice(0, hashIdx);
-    }
-    // Query
-    const searchIdx = rest.indexOf('?');
-    if (searchIdx >= 0) {
-      search = rest.slice(searchIdx + 1);
-      rest = rest.slice(0, searchIdx);
-    }
-    // Separate authority from path
-    const slashIdx = rest.indexOf('/');
-    let authority;
-    if (slashIdx >= 0) {
-      authority = rest.slice(0, slashIdx);
-      pathname = rest.slice(slashIdx);
-    } else {
-      authority = rest;
-      pathname = '/';
-    }
-    // Userinfo
-    const atIdx = authority.lastIndexOf('@');
-    if (atIdx >= 0) {
-      const userinfo = authority.slice(0, atIdx);
-      authority = authority.slice(atIdx + 1);
-      const ci = userinfo.indexOf(':');
-      if (ci >= 0) {
-        username = _percentEncode(userinfo.slice(0, ci), _USERINFO_ENCODE_SET);
-        password = _percentEncode(userinfo.slice(ci + 1), _USERINFO_ENCODE_SET);
-      } else {
-        username = _percentEncode(userinfo, _USERINFO_ENCODE_SET);
-      }
-    }
-    // Host + port (IPv6 aware)
-    if (authority.startsWith('[')) {
-      const cb = authority.indexOf(']');
-      if (cb < 0) return null;
-      const normalized = _normalizeIPv6(authority.slice(0, cb + 1));
-      if (normalized === null) return null;
-      host = normalized;
-      const after = authority.slice(cb + 1);
-      if (after.startsWith(':')) port = after.slice(1);
-      else if (after.length > 0) return null;
-    } else {
-      const ci = authority.lastIndexOf(':');
-      if (ci >= 0) {
-        host = _normalizeHost(authority.slice(0, ci), scheme);
-        port = authority.slice(ci + 1);
-      } else {
-        host = _normalizeHost(authority, scheme);
-      }
-    }
-    if (port && (!/^\d+$/.test(port) || Number(port) > 65535)) return null;
-    // Strip default port
-    if (port && _DEFAULT_PORTS[scheme] === port) port = '';
-    if (!pathname) pathname = '/';
-  } else {
-    // No authority (e.g. data:, javascript:, opaque paths)
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx >= 0) {
-      hash = rest.slice(hashIdx + 1);
-      rest = rest.slice(0, hashIdx);
-    }
-    const searchIdx = rest.indexOf('?');
-    if (searchIdx >= 0) {
-      search = rest.slice(searchIdx + 1);
-      rest = rest.slice(0, searchIdx);
-    }
-    pathname = rest;
-    opaquePath = !_isSpecialScheme(scheme) && !pathname.startsWith('/');
-  }
-  const normalizedPath = opaquePath ? pathname : _normalizePath(pathname, hasAuthority);
-  const encodedPath = opaquePath
-    ? _encodeOpaquePath(normalizedPath, search.length > 0 || hash.length > 0)
-    : _percentEncode(normalizedPath, _PATH_ENCODE_SET);
-  return {
-    scheme,
-    username,
-    password,
-    host,
-    port,
-    pathname: encodedPath,
-    search: _percentEncode(search, _QUERY_ENCODE_SET),
-    hash: _percentEncode(hash, _FRAGMENT_ENCODE_SET),
+function _basicURLParse(
+  rawInput: string,
+  base: URLRecord | null,
+  existingUrl: URLRecord | null = null,
+  stateOverride: number = -1,
+): URLRecord | null {
+  const hasOverride = stateOverride >= 0;
+  const input = _preprocessInput(rawInput, existingUrl === null);
+  const url: URLRecord = existingUrl ?? {
+    scheme: '',
+    username: '',
+    password: '',
+    host: null,
+    port: null,
+    path: [],
+    query: null,
+    fragment: null,
   };
-}
-/**
- * Resolve a relative reference against a parsed base URL.
- * Implements RFC 3986 §5.2.
- */
-function _resolveRelative(input: string, base: URLState): URLState {
-  const baseIsOpaque =
-    !_isSpecialScheme(base.scheme) && base.host === '' && !base.pathname.startsWith('/');
-  if (!input) {
-    return Object.assign({}, base);
-  }
-  if (input.startsWith('#')) {
-    return Object.assign({}, base, { hash: _percentEncode(input.slice(1), _FRAGMENT_ENCODE_SET) });
-  }
-  if (input.startsWith('?')) {
-    if (baseIsOpaque)
-      return Object.assign({}, base, {
-        search: _percentEncode(input.slice(1), _QUERY_ENCODE_SET),
-        hash: '',
-      });
-    const qi = input.indexOf('#');
-    if (qi >= 0) {
-      return Object.assign({}, base, {
-        search: _percentEncode(input.slice(1, qi), _QUERY_ENCODE_SET),
-        hash: _percentEncode(input.slice(qi + 1), _FRAGMENT_ENCODE_SET),
-      });
+
+  let state = hasOverride ? stateOverride : STATE_SCHEME_START;
+  let buffer = '';
+  let atSignSeen = false;
+  let insideBrackets = false;
+  let passwordTokenSeen = false;
+  const len = input.length;
+
+  for (let pointer = 0; pointer <= len; pointer++) {
+    const c = pointer < len ? input.charCodeAt(pointer) : -1;
+
+    switch (state) {
+      case STATE_SCHEME_START: {
+        if (c >= 0 && _isAsciiAlpha(c)) {
+          buffer += String.fromCharCode(c | 32);
+          state = STATE_SCHEME;
+        } else if (!hasOverride) {
+          state = STATE_NO_SCHEME;
+          pointer--;
+        } else {
+          return null;
+        }
+        break;
+      }
+
+      case STATE_SCHEME: {
+        if (c >= 0 && (_isAsciiAlnum(c) || c === 0x2b || c === 0x2d || c === 0x2e)) {
+          buffer += String.fromCharCode(c >= 0x41 && c <= 0x5a ? c | 32 : c);
+        } else if (c === 0x3a) {
+          if (hasOverride) {
+            const curSpecial = _isSpecialScheme(url.scheme);
+            const newSpecial = _isSpecialScheme(buffer);
+            if (curSpecial !== newSpecial) return url;
+            if ((_includesCredentials(url) || url.port !== null) && buffer === 'file') return url;
+            if (url.scheme === 'file' && url.host === '') return url;
+          }
+          url.scheme = buffer;
+          if (hasOverride) {
+            if (url.port !== null && _DEFAULT_PORTS[url.scheme] === url.port) {
+              url.port = null;
+            }
+            return url;
+          }
+          buffer = '';
+          if (url.scheme === 'file') {
+            state = STATE_FILE;
+          } else if (_isSpecialScheme(url.scheme) && base !== null && base.scheme === url.scheme) {
+            state = STATE_SPECIAL_RELATIVE_OR_AUTHORITY;
+          } else if (_isSpecialScheme(url.scheme)) {
+            state = STATE_SPECIAL_AUTHORITY_SLASHES;
+          } else if (pointer + 1 < len && input.charCodeAt(pointer + 1) === 0x2f) {
+            state = STATE_PATH_OR_AUTHORITY;
+            pointer++;
+          } else {
+            url.path = '';
+            state = STATE_OPAQUE_PATH;
+          }
+        } else if (!hasOverride) {
+          buffer = '';
+          state = STATE_NO_SCHEME;
+          pointer = -1;
+        } else {
+          return null;
+        }
+        break;
+      }
+
+      case STATE_NO_SCHEME: {
+        if (base === null || (typeof base.path === 'string' && c !== 0x23)) {
+          return null;
+        }
+        if (typeof base.path === 'string' && c === 0x23) {
+          url.scheme = base.scheme;
+          url.path = base.path;
+          url.query = base.query;
+          url.fragment = '';
+          state = STATE_FRAGMENT;
+        } else if (base.scheme !== 'file') {
+          state = STATE_RELATIVE;
+          pointer--;
+        } else {
+          state = STATE_FILE;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_SPECIAL_RELATIVE_OR_AUTHORITY: {
+        if (c === 0x2f && pointer + 1 < len && input.charCodeAt(pointer + 1) === 0x2f) {
+          state = STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES;
+          pointer++;
+        } else {
+          state = STATE_RELATIVE;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_PATH_OR_AUTHORITY: {
+        if (c === 0x2f) {
+          state = STATE_AUTHORITY;
+        } else {
+          state = STATE_PATH;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_RELATIVE: {
+        url.scheme = base!.scheme;
+        if (c === 0x2f) {
+          state = STATE_RELATIVE_SLASH;
+        } else if (_isSpecialScheme(url.scheme) && c === 0x5c) {
+          state = STATE_RELATIVE_SLASH;
+        } else {
+          url.username = base!.username;
+          url.password = base!.password;
+          url.host = base!.host;
+          url.port = base!.port;
+          url.path = (base!.path as string[]).slice();
+          url.query = base!.query;
+          if (c === 0x3f) {
+            url.query = '';
+            state = STATE_QUERY;
+          } else if (c === 0x23) {
+            url.fragment = '';
+            state = STATE_FRAGMENT;
+          } else if (c !== -1) {
+            url.query = null;
+            _shortenPath(url);
+            state = STATE_PATH;
+            pointer--;
+          }
+        }
+        break;
+      }
+
+      case STATE_RELATIVE_SLASH: {
+        if (_isSpecialScheme(url.scheme) && (c === 0x2f || c === 0x5c)) {
+          state = STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES;
+        } else if (c === 0x2f) {
+          state = STATE_AUTHORITY;
+        } else {
+          url.username = base!.username;
+          url.password = base!.password;
+          url.host = base!.host;
+          url.port = base!.port;
+          state = STATE_PATH;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_SPECIAL_AUTHORITY_SLASHES: {
+        if (c === 0x2f && pointer + 1 < len && input.charCodeAt(pointer + 1) === 0x2f) {
+          state = STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES;
+          pointer++;
+        } else {
+          state = STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_SPECIAL_AUTHORITY_IGNORE_SLASHES: {
+        if (c !== 0x2f && c !== 0x5c) {
+          state = STATE_AUTHORITY;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_AUTHORITY: {
+        if (c === 0x40) {
+          if (atSignSeen) buffer = '%40' + buffer;
+          atSignSeen = true;
+          for (let i = 0; i < buffer.length; i++) {
+            const code = buffer.charCodeAt(i);
+            if (code === 0x3a && !passwordTokenSeen) {
+              passwordTokenSeen = true;
+              continue;
+            }
+            let encoded: string;
+            if (code < 0x80) {
+              encoded = (_ASCII_ENC[code]! & ENC_USERINFO) !== 0 ? _HEX_PCT[code]! : buffer[i]!;
+            } else {
+              let cp = code;
+              if (code >= 0xd800 && code <= 0xdbff && i + 1 < buffer.length) {
+                const lo = buffer.charCodeAt(i + 1);
+                if (lo >= 0xdc00 && lo <= 0xdfff) {
+                  cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+                  i++;
+                } else {
+                  cp = 0xfffd;
+                }
+              } else if (code >= 0xd800 && code <= 0xdfff) {
+                cp = 0xfffd;
+              }
+              encoded = _pctEncodeCP(cp);
+            }
+            if (passwordTokenSeen) url.password += encoded;
+            else url.username += encoded;
+          }
+          buffer = '';
+        } else if (
+          c === -1 ||
+          c === 0x2f ||
+          c === 0x3f ||
+          c === 0x23 ||
+          (_isSpecialScheme(url.scheme) && c === 0x5c)
+        ) {
+          if (atSignSeen && buffer === '') return null;
+          pointer -= buffer.length + 1;
+          buffer = '';
+          state = STATE_HOST;
+        } else {
+          // Fast-scan ahead to the next delimiter or '@'.
+          const special = _isSpecialScheme(url.scheme);
+          const runStart = pointer;
+          while (pointer + 1 < len) {
+            const next = input.charCodeAt(pointer + 1);
+            if (
+              next === 0x40 ||
+              next === 0x2f ||
+              next === 0x3f ||
+              next === 0x23 ||
+              (special && next === 0x5c)
+            ) {
+              break;
+            }
+            pointer++;
+          }
+          buffer += input.slice(runStart, pointer + 1);
+        }
+        break;
+      }
+
+      case STATE_HOST:
+      case STATE_HOSTNAME: {
+        if (hasOverride && url.scheme === 'file') {
+          pointer--;
+          state = STATE_FILE_HOST;
+        } else if (c === 0x3a && !insideBrackets) {
+          if (buffer === '') return null;
+          if (stateOverride === STATE_HOSTNAME) return null;
+          const host = _parseHost(buffer, !_isSpecialScheme(url.scheme));
+          if (host === null) return null;
+          url.host = host;
+          buffer = '';
+          state = STATE_PORT;
+        } else if (
+          c === -1 ||
+          c === 0x2f ||
+          c === 0x3f ||
+          c === 0x23 ||
+          (_isSpecialScheme(url.scheme) && c === 0x5c)
+        ) {
+          pointer--;
+          if (_isSpecialScheme(url.scheme) && buffer === '') return null;
+          if (hasOverride && buffer === '' && (_includesCredentials(url) || url.port !== null)) {
+            return null;
+          }
+          const host = _parseHost(buffer, !_isSpecialScheme(url.scheme));
+          if (host === null) return null;
+          url.host = host;
+          buffer = '';
+          state = STATE_PATH_START;
+          if (hasOverride) return url;
+        } else {
+          if (c === 0x5b) insideBrackets = true;
+          else if (c === 0x5d) insideBrackets = false;
+          // Fast-scan plain host characters.
+          const special = _isSpecialScheme(url.scheme);
+          const runStart = pointer;
+          while (pointer + 1 < len) {
+            const next = input.charCodeAt(pointer + 1);
+            if (
+              next === 0x3a ||
+              next === 0x5b ||
+              next === 0x5d ||
+              next === 0x2f ||
+              next === 0x3f ||
+              next === 0x23 ||
+              (special && next === 0x5c)
+            ) {
+              break;
+            }
+            pointer++;
+          }
+          buffer += input.slice(runStart, pointer + 1);
+        }
+        break;
+      }
+
+      case STATE_PORT: {
+        if (c >= 0 && _isAsciiDigit(c)) {
+          buffer += input[pointer]!;
+        } else if (
+          c === -1 ||
+          c === 0x2f ||
+          c === 0x3f ||
+          c === 0x23 ||
+          (_isSpecialScheme(url.scheme) && c === 0x5c) ||
+          hasOverride
+        ) {
+          if (buffer !== '') {
+            const port = parseInt(buffer, 10);
+            if (port > 65535) return null;
+            url.port = _DEFAULT_PORTS[url.scheme] === port ? null : port;
+            buffer = '';
+          }
+          if (hasOverride) return url;
+          state = STATE_PATH_START;
+          pointer--;
+        } else {
+          return null;
+        }
+        break;
+      }
+
+      case STATE_FILE: {
+        url.scheme = 'file';
+        url.host = '';
+        if (c === 0x2f || c === 0x5c) {
+          state = STATE_FILE_SLASH;
+        } else if (base !== null && base.scheme === 'file') {
+          url.host = base.host;
+          url.path = (base.path as string[]).slice();
+          url.query = base.query;
+          if (c === 0x3f) {
+            url.query = '';
+            state = STATE_QUERY;
+          } else if (c === 0x23) {
+            url.fragment = '';
+            state = STATE_FRAGMENT;
+          } else if (c !== -1) {
+            url.query = null;
+            if (!_startsWithWindowsDriveLetter(input, pointer)) {
+              _shortenPath(url);
+            } else {
+              url.path = [];
+            }
+            state = STATE_PATH;
+            pointer--;
+          }
+        } else {
+          state = STATE_PATH;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_FILE_SLASH: {
+        if (c === 0x2f || c === 0x5c) {
+          state = STATE_FILE_HOST;
+        } else {
+          if (base !== null && base.scheme === 'file') {
+            url.host = base.host;
+            const basePath = base.path as string[];
+            if (
+              !_startsWithWindowsDriveLetter(input, pointer) &&
+              basePath.length > 0 &&
+              _isNormalizedWindowsDriveLetter(basePath[0]!)
+            ) {
+              (url.path as string[]).push(basePath[0]!);
+            }
+          }
+          state = STATE_PATH;
+          pointer--;
+        }
+        break;
+      }
+
+      case STATE_FILE_HOST: {
+        if (c === -1 || c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) {
+          pointer--;
+          if (!hasOverride && _isWindowsDriveLetter(buffer)) {
+            state = STATE_PATH;
+          } else if (buffer === '') {
+            url.host = '';
+            if (hasOverride) return url;
+            state = STATE_PATH_START;
+          } else {
+            let host = _parseHost(buffer, !_isSpecialScheme(url.scheme));
+            if (host === null) return null;
+            if (host === 'localhost') host = '';
+            url.host = host;
+            if (hasOverride) return url;
+            buffer = '';
+            state = STATE_PATH_START;
+          }
+        } else {
+          buffer += input[pointer]!;
+        }
+        break;
+      }
+
+      case STATE_PATH_START: {
+        if (_isSpecialScheme(url.scheme)) {
+          state = STATE_PATH;
+          if (c !== 0x2f && c !== 0x5c) pointer--;
+        } else if (!hasOverride && c === 0x3f) {
+          url.query = '';
+          state = STATE_QUERY;
+        } else if (!hasOverride && c === 0x23) {
+          url.fragment = '';
+          state = STATE_FRAGMENT;
+        } else if (c !== -1) {
+          state = STATE_PATH;
+          if (c !== 0x2f) pointer--;
+        } else if (hasOverride && url.host === null) {
+          (url.path as string[]).push('');
+        }
+        break;
+      }
+
+      case STATE_PATH: {
+        const special = _isSpecialScheme(url.scheme);
+        if (
+          c === -1 ||
+          c === 0x2f ||
+          (special && c === 0x5c) ||
+          (!hasOverride && (c === 0x3f || c === 0x23))
+        ) {
+          if (_isDoubleDotSegment(buffer)) {
+            _shortenPath(url);
+            if (c !== 0x2f && !(special && c === 0x5c)) {
+              (url.path as string[]).push('');
+            }
+          } else if (_isSingleDotSegment(buffer) && c !== 0x2f && !(special && c === 0x5c)) {
+            (url.path as string[]).push('');
+          } else if (!_isSingleDotSegment(buffer)) {
+            const pathArr = url.path as string[];
+            if (url.scheme === 'file' && pathArr.length === 0 && _isWindowsDriveLetter(buffer)) {
+              buffer = buffer[0]! + ':';
+            }
+            pathArr.push(buffer);
+          }
+          buffer = '';
+          if (c === 0x3f) {
+            url.query = '';
+            state = STATE_QUERY;
+          } else if (c === 0x23) {
+            url.fragment = '';
+            state = STATE_FRAGMENT;
+          }
+        } else if (c < 0x80 && (_ASCII_ENC[c]! & ENC_PATH) === 0) {
+          // Fast-scan clean ASCII path characters in one slice.
+          const runStart = pointer;
+          while (pointer + 1 < len) {
+            const next = input.charCodeAt(pointer + 1);
+            if (
+              next >= 0x80 ||
+              (_ASCII_ENC[next]! & ENC_PATH) !== 0 ||
+              next === 0x2f ||
+              (special && next === 0x5c) ||
+              (!hasOverride && (next === 0x3f || next === 0x23))
+            ) {
+              break;
+            }
+            pointer++;
+          }
+          buffer += input.slice(runStart, pointer + 1);
+        } else if (c < 0x80) {
+          buffer += _HEX_PCT[c]!;
+        } else {
+          let cp = c;
+          if (c >= 0xd800 && c <= 0xdbff && pointer + 1 < len) {
+            const lo = input.charCodeAt(pointer + 1);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+              cp = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+              pointer++;
+            } else {
+              cp = 0xfffd;
+            }
+          } else if (c >= 0xd800 && c <= 0xdfff) {
+            cp = 0xfffd;
+          }
+          buffer += _pctEncodeCP(cp);
+        }
+        break;
+      }
+
+      case STATE_OPAQUE_PATH: {
+        if (c === 0x3f) {
+          url.query = '';
+          state = STATE_QUERY;
+        } else if (c === 0x23) {
+          url.fragment = '';
+          state = STATE_FRAGMENT;
+        } else if (c === 0x20) {
+          const next = pointer + 1 < len ? input.charCodeAt(pointer + 1) : -1;
+          url.path = (url.path as string) + (next === 0x3f || next === 0x23 ? '%20' : ' ');
+        } else if (c !== -1) {
+          if (c < 0x80 && (_ASCII_ENC[c]! & ENC_C0) === 0) {
+            const runStart = pointer;
+            while (pointer + 1 < len) {
+              const next = input.charCodeAt(pointer + 1);
+              if (
+                next >= 0x80 ||
+                (_ASCII_ENC[next]! & ENC_C0) !== 0 ||
+                next === 0x3f ||
+                next === 0x23 ||
+                next === 0x20
+              ) {
+                break;
+              }
+              pointer++;
+            }
+            url.path = (url.path as string) + input.slice(runStart, pointer + 1);
+          } else if (c < 0x80) {
+            url.path = (url.path as string) + _HEX_PCT[c]!;
+          } else {
+            let cp = c;
+            if (c >= 0xd800 && c <= 0xdbff && pointer + 1 < len) {
+              const lo = input.charCodeAt(pointer + 1);
+              if (lo >= 0xdc00 && lo <= 0xdfff) {
+                cp = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+                pointer++;
+              } else {
+                cp = 0xfffd;
+              }
+            } else if (c >= 0xd800 && c <= 0xdfff) {
+              cp = 0xfffd;
+            }
+            url.path = (url.path as string) + _pctEncodeCP(cp);
+          }
+        }
+        break;
+      }
+
+      case STATE_QUERY: {
+        if (!hasOverride && c === 0x23) {
+          url.fragment = '';
+          state = STATE_FRAGMENT;
+        } else if (c !== -1) {
+          const mask = _isSpecialScheme(url.scheme) ? ENC_SPECIAL_QUERY : ENC_QUERY;
+          if (!hasOverride) {
+            // Fast path: slice until '#' or EOF and encode in one pass.
+            const hashIdx = input.indexOf('#', pointer);
+            const endIdx = hashIdx < 0 ? len : hashIdx;
+            url.query = (url.query ?? '') + _utf8PercentEncode(input.slice(pointer, endIdx), mask);
+            if (hashIdx >= 0) {
+              pointer = hashIdx - 1;
+            } else {
+              return url;
+            }
+          } else {
+            url.query = (url.query ?? '') + _utf8PercentEncode(input.slice(pointer), mask);
+            return url;
+          }
+        }
+        break;
+      }
+
+      case STATE_FRAGMENT: {
+        if (c !== -1) {
+          url.fragment =
+            (url.fragment ?? '') + _utf8PercentEncode(input.slice(pointer), ENC_FRAGMENT);
+          return url;
+        }
+        break;
+      }
     }
-    return Object.assign({}, base, {
-      search: _percentEncode(input.slice(1), _QUERY_ENCODE_SET),
-      hash: '',
-    });
   }
-  if (input.startsWith('//')) {
-    return _parseURL(base.scheme + ':' + input, null)!;
-  }
-  if (baseIsOpaque) throw new TypeError('Cannot resolve relative URL against opaque base');
-  // Strip fragment and query from input before resolving path
-  let rest = input;
-  let hash = '';
-  let search = '';
-  const hi = rest.indexOf('#');
-  if (hi >= 0) {
-    hash = rest.slice(hi + 1);
-    rest = rest.slice(0, hi);
-  }
-  const qi = rest.indexOf('?');
-  if (qi >= 0) {
-    search = rest.slice(qi + 1);
-    rest = rest.slice(0, qi);
-  }
-  if (rest.startsWith('/')) {
-    return Object.assign({}, base, {
-      pathname: _percentEncode(_normalizePath(rest, true), _PATH_ENCODE_SET),
-      search: _percentEncode(search, _QUERY_ENCODE_SET),
-      hash: _percentEncode(hash, _FRAGMENT_ENCODE_SET),
-    });
-  }
-  // Relative path: merge with base directory
-  const lastSlash = base.pathname.lastIndexOf('/');
-  const dir = lastSlash >= 0 ? base.pathname.slice(0, lastSlash + 1) : '/';
-  return Object.assign({}, base, {
-    pathname: _percentEncode(_normalizePath(dir + rest, true), _PATH_ENCODE_SET),
-    search: _percentEncode(search, _QUERY_ENCODE_SET),
-    hash: _percentEncode(hash, _FRAGMENT_ENCODE_SET),
-  });
+
+  return url;
 }
-/**
- * Resolve `.` and `..` segments in a slash-delimited path.
- *
- * When `hasAuthority` is true the result always keeps a leading slash, since
- * a URL with an authority cannot have a rootless path. A trailing slash on
- * the input is preserved.
- */
-function _normalizePath(path: string, hasAuthority: boolean): string {
-  if (!path) return hasAuthority ? '/' : '';
-  const leadingSlash = path.startsWith('/');
-  const trailingSlash = path.length > 1 && path.endsWith('/');
-  const segments = path.split('/');
-  const out = [];
-  for (const seg of segments) {
-    if (seg === '.') {
-    } else if (seg === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '') out.pop();
-    } else {
-      out.push(seg);
+
+// ---------------------------------------------------------------------------
+// WHATWG URL §4.4 Serializer & §4.5 Origin
+// ---------------------------------------------------------------------------
+
+function _serializePath(url: URLRecord): string {
+  if (typeof url.path === 'string') return url.path;
+  const segments = url.path;
+  if (segments.length === 0) return '';
+  return '/' + segments.join('/');
+}
+
+function _serializeURL(url: URLRecord, excludeFragment = false): string {
+  let output = url.scheme + ':';
+  if (url.host !== null) {
+    output += '//';
+    if (url.username !== '' || url.password !== '') {
+      output += url.username;
+      if (url.password !== '') output += ':' + url.password;
+      output += '@';
     }
+    output += url.host;
+    if (url.port !== null) output += ':' + url.port;
+  } else if (typeof url.path !== 'string' && url.path.length > 1 && url.path[0] === '') {
+    // WHATWG §4.4 step 4: non-special null-host path starting with empty segment.
+    output += '/.';
   }
-  let result = out.join('/');
-  if (!result.startsWith('/') && (leadingSlash || hasAuthority)) result = '/' + result;
-  if (trailingSlash && !result.endsWith('/')) result += '/';
-  return result;
+  output += _serializePath(url);
+  if (url.query !== null) output += '?' + url.query;
+  if (!excludeFragment && url.fragment !== null) output += '#' + url.fragment;
+  return output;
 }
-/**
- *  Serialize a URL state object to a string. */
-function _serialize(s: URLState): string {
-  let href = s.scheme + ':';
-  if (s.host !== '' || s.scheme === 'file') {
-    href += '//';
-    if (s.username || s.password) {
-      href += s.username;
-      if (s.password) href += ':' + s.password;
-      href += '@';
-    }
-    href += s.host;
-    if (s.port) href += ':' + s.port;
-  }
-  href += s.pathname;
-  if (s.search) href += '?' + s.search;
-  if (s.hash) href += '#' + s.hash;
-  return href;
-}
-/**
- *  Compute the origin for a parsed URL state. */
-function _origin(s: URLState): string {
-  const { scheme, host, port } = s;
+
+function _origin(url: URLRecord): string {
+  const { scheme, host, port } = url;
   if (
     scheme === 'http' ||
     scheme === 'https' ||
@@ -1259,32 +2035,32 @@ function _origin(s: URLState): string {
     scheme === 'wss' ||
     scheme === 'ftp'
   ) {
-    return scheme + '://' + host + (port ? ':' + port : '');
+    return `${scheme}://${host ?? ''}${port !== null ? ':' + port : ''}`;
   }
   if (scheme === 'blob') {
-    const inner = _parseURL(s.pathname, null);
-    return inner === null ? 'null' : _origin(inner);
+    // WHATWG URL §4.5: blob URL origin is inner URL's origin ONLY for http/https.
+    const inner = _basicURLParse(_serializePath(url), null);
+    if (inner !== null && (inner.scheme === 'http' || inner.scheme === 'https')) {
+      return _origin(inner);
+    }
+    return 'null';
   }
   return 'null';
 }
+
 // ---------------------------------------------------------------------------
 // URL
 // ---------------------------------------------------------------------------
+
 /**
  * WHATWG `URL` global — parse, inspect, and mutate URLs.
  *
  * The constructor parses an absolute URL, or a relative reference resolved
  * against a base, and throws `TypeError` on unparseable input. Component
- * getters read from the parsed state; setters re-normalize their component
- * (lowercasing, default-port stripping, dot-segment resolution,
- * percent-encoding) and, per the WHATWG setter model, silently ignore
- * invalid values rather than throwing. `searchParams` is a live
- * `URLSearchParams` view that stays in sync with `search` in both
- * directions.
- *
- * The class also hosts the File API object-URL registry:
- * `URL.createObjectURL()` mints a `blob:` URL that keeps its Blob alive in a
- * module-level store until `URL.revokeObjectURL()` drops it.
+ * getters read from the parsed state; setters follow WHATWG §6.1 `state
+ * override` rules and silently ignore invalid values rather than throwing.
+ * `searchParams` is a lazily allocated live `URLSearchParams` view that stays
+ * synchronized with `search` in both directions.
  *
  * Installed on `globalThis`, so application code uses it without importing
  * this internal module.
@@ -1305,41 +2081,12 @@ function _origin(s: URLState): string {
  * ```
  */
 export class URL {
-  /**
-   * Parsed component state — the single source of truth for every getter.
-   *
-   * Setters mutate its fields directly; `href` and `toString()` serialize it
-   * on demand rather than caching a string.
-   *
-   * @internal
-   */
-  #state: URLState;
-  /**
-   * The attached live URLSearchParams returned by `searchParams`.
-   *
-   * Created once in the constructor with an onUpdate callback that writes
-   * mutations back into `#state.search`; the `search` and `href` setters
-   * resync it in the other direction via `setQuery`.
-   *
-   * @internal
-   */
-  #params: URLSearchParams;
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new URL('https://example.com')); // "[object URL]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'URL';
-  }
+  #state: URLRecord;
+  #params: URLSearchParams | null = null;
+  #syncParams: ((query: string) => void) | null = null;
+
   /**
    * Parse a URL from an absolute input or a relative input with base.
-   *
-   * Invalid inputs throw TypeError. The parser lowercases schemes and hosts,
-   * strips default ports, normalizes dot segments, and percent-encodes unsafe
-   * component characters.
    *
    * ```typescript no_run
    * const url = new URL('../b', 'https://example.com/a/c');
@@ -1347,28 +2094,23 @@ export class URL {
    * ```
    */
   constructor(input: string | URL, base?: string | URL) {
-    let baseState = null;
+    if (arguments.length < 1) {
+      throw new TypeError('URL constructor requires at least 1 argument');
+    }
+    let baseRecord: URLRecord | null = null;
     if (base !== undefined) {
       const baseString = String(base);
-      baseState = _parseURL(baseString, null);
-      if (!baseState) throw new TypeError('Invalid base URL: ' + base);
+      baseRecord = _basicURLParse(baseString, null);
+      if (baseRecord === null) throw new TypeError('Invalid base URL: ' + baseString);
     }
     const inputString = String(input);
-    const state = _parseURL(inputString, baseState);
-    if (!state) throw new TypeError('Invalid URL: ' + inputString);
-    this.#state = state;
-    const url = this;
-    this.#params = new URLSearchParams(null, function syncSearch(search) {
-      url.#state.search = search;
-    });
-    this.#params.setQuery(state.search);
+    const record = _basicURLParse(inputString, baseRecord);
+    if (record === null) throw new TypeError('Invalid URL: ' + inputString);
+    this.#state = record;
   }
+
   /**
    * Create a `blob:` URL for a Blob or File.
-   *
-   * The returned URL embeds the current `globalThis.location` origin when one
-   * is available and stores a reference to the Blob until revoked. Each call
-   * returns a fresh URL, even for the same Blob.
    *
    * ```typescript no_run
    * const url = URL.createObjectURL(new Blob(['hello']));
@@ -1383,50 +2125,49 @@ export class URL {
     _blobUrlStore.set(url, object);
     return url;
   }
+
   /**
    * Revoke a `blob:` URL created by `URL.createObjectURL()`.
-   *
-   * Revocation is an exact string match. Unknown URLs and non-blob strings are
-   * accepted as no-ops, matching browser behavior.
    *
    * ```typescript no_run
    * URL.revokeObjectURL('blob:https://example.test/id');
    * ```
    */
   static revokeObjectURL(url: string): void {
+    if (arguments.length < 1) {
+      throw new TypeError('URL.revokeObjectURL requires 1 argument');
+    }
     _blobUrlStore.delete(String(url));
   }
-  // --- Serialization ---
+
   /**
    * Full serialized URL.
-   *
-   * Setting href reparses the value and resynchronizes searchParams. Invalid
-   * values throw TypeError.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com/');
    * url.href = 'https://example.com/a?x=1';
    * ```
    */
-  get href() {
-    return _serialize(this.#state);
+  get href(): string {
+    return _serializeURL(this.#state);
   }
+
   /**
    * Replace the full URL by parsing a new absolute URL string.
-   *
-   * Invalid input throws TypeError and leaves the previous URL unchanged.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.href = 'https://example.org/path';
    * ```
    */
-  set href(value) {
-    const state = _parseURL(String(value), null);
-    if (!state) throw new TypeError('Invalid URL: ' + value);
-    this.#state = state;
-    this.#params.setQuery(state.search);
+  set href(value: string) {
+    const str = String(value);
+    const record = _basicURLParse(str, null);
+    if (record === null) throw new TypeError('Invalid URL: ' + str);
+    this.#state = record;
+    if (this.#syncParams !== null) this.#syncParams(record.query ?? '');
   }
+
   /**
    * Return href as a string.
    *
@@ -1434,9 +2175,10 @@ export class URL {
    * new URL('https://example.com/').toString(); // "https://example.com/"
    * ```
    */
-  toString() {
-    return this.href;
+  toString(): string {
+    return _serializeURL(this.#state);
   }
+
   /**
    * Return href for JSON serialization.
    *
@@ -1444,64 +2186,46 @@ export class URL {
    * JSON.stringify(new URL('https://example.com/')); // "\"https://example.com/\""
    * ```
    */
-  toJSON() {
-    return this.href;
+  toJSON(): string {
+    return _serializeURL(this.#state);
   }
-  // --- Origin (read-only) ---
+
   /**
-   * Serialized origin, or the string "null" for opaque origins.
-   *
-   * Only http, https, ws, wss, and ftp URLs have a tuple origin; `blob:` URLs
-   * report the origin of their inner URL. Everything else (including `file:`
-   * and custom schemes) serializes as "null".
+   * Serialized origin, or the string `"null"` for opaque origins.
    *
    * ```typescript no_run
    * new URL('https://example.com:443/a').origin; // "https://example.com"
    * new URL('file:///tmp/x').origin;             // "null"
    * ```
    */
-  get origin() {
+  get origin(): string {
     return _origin(this.#state);
   }
-  // --- Scheme ---
+
   /**
    * Scheme with trailing colon.
-   *
-   * Setting protocol accepts valid scheme strings and strips a trailing colon.
-   * Switching between special and non-special schemes is ignored.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.protocol = 'http:';
    * ```
    */
-  get protocol() {
+  get protocol(): string {
     return this.#state.scheme + ':';
   }
+
   /**
-   * Replace the scheme when the change is allowed.
-   *
-   * Invalid schemes and special-to-non-special transitions are ignored.
+   * Replace the scheme using WHATWG §6.1 `scheme start state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.protocol = 'http';
    * ```
    */
-  set protocol(value) {
-    value = _stripURLTabsAndNewlines(String(value)).replace(/:$/, '').toLowerCase();
-    if (/^[a-z][a-z0-9+\-.]*$/.test(value)) {
-      // Per WHATWG: cannot switch between special and non-special schemes
-      const currentIsSpecial = this.#state.scheme in _DEFAULT_PORTS;
-      const newIsSpecial = value in _DEFAULT_PORTS;
-      if (currentIsSpecial !== newIsSpecial) return;
-      this.#state.scheme = value;
-      if (this.#state.port && _DEFAULT_PORTS[value] === this.#state.port) {
-        this.#state.port = '';
-      }
-    }
+  set protocol(value: string) {
+    _basicURLParse(String(value) + ':', null, this.#state, STATE_SCHEME_START);
   }
-  // --- Credentials ---
+
   /**
    * Percent-encoded username component.
    *
@@ -1511,9 +2235,10 @@ export class URL {
    * url.username; // "user%20name"
    * ```
    */
-  get username() {
+  get username(): string {
     return this.#state.username;
   }
+
   /**
    * Set the username after userinfo percent-encoding.
    *
@@ -1522,9 +2247,11 @@ export class URL {
    * url.username = 'user name';
    * ```
    */
-  set username(value) {
-    this.#state.username = _percentEncode(String(value), _USERINFO_ENCODE_SET);
+  set username(value: string) {
+    if (_cannotHaveUsernamePasswordPort(this.#state)) return;
+    this.#state.username = _utf8PercentEncode(_toUSVString(value), ENC_USERINFO);
   }
+
   /**
    * Percent-encoded password component.
    *
@@ -1533,9 +2260,10 @@ export class URL {
    * url.password = 'p@ss';
    * ```
    */
-  get password() {
+  get password(): string {
     return this.#state.password;
   }
+
   /**
    * Set the password after userinfo percent-encoding.
    *
@@ -1544,15 +2272,13 @@ export class URL {
    * url.password = 'secret';
    * ```
    */
-  set password(value) {
-    this.#state.password = _percentEncode(String(value), _USERINFO_ENCODE_SET);
+  set password(value: string) {
+    if (_cannotHaveUsernamePasswordPort(this.#state)) return;
+    this.#state.password = _utf8PercentEncode(_toUSVString(value), ENC_USERINFO);
   }
-  // --- Host ---
+
   /**
    * Hostname plus optional port.
-   *
-   * Setting host lowercases the hostname and strips default ports. Malformed
-   * bracketed IPv6 input is ignored.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
@@ -1560,96 +2286,64 @@ export class URL {
    * url.host; // "example.com"
    * ```
    */
-  get host() {
+  get host(): string {
     const { host, port } = this.#state;
-    return port ? host + ':' + port : host;
+    if (host === null) return '';
+    return port === null ? host : `${host}:${port}`;
   }
+
   /**
-   * Set hostname and optional port from a host string.
-   *
-   * IPv6 bracket notation is preserved. Default ports are normalized away.
+   * Set hostname and optional port using WHATWG §6.1 `host state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.host = 'localhost:8443';
    * ```
    */
-  set host(value) {
-    value = _stripURLTabsAndNewlines(String(value));
-    if (value.startsWith('[')) {
-      const cb = value.indexOf(']');
-      if (cb < 0) return;
-      this.#state.host = value.slice(0, cb + 1).toLowerCase();
-      const after = value.slice(cb + 1);
-      if (after.startsWith(':')) {
-        const p = after.slice(1);
-        this.#state.port = _DEFAULT_PORTS[this.#state.scheme] === p ? '' : p;
-      }
-    } else {
-      const ci = value.lastIndexOf(':');
-      if (ci >= 0) {
-        const host = _normalizeHostSetterValue(value.slice(0, ci), this.#state.scheme);
-        if (host === null) return;
-        this.#state.host = host;
-        const p = value.slice(ci + 1);
-        this.#state.port = _DEFAULT_PORTS[this.#state.scheme] === p ? '' : p;
-      } else {
-        const host = _normalizeHostSetterValue(value, this.#state.scheme);
-        if (host === null) return;
-        this.#state.host = host;
-      }
-    }
+  set host(value: string) {
+    if (typeof this.#state.path === 'string') return;
+    _basicURLParse(String(value), null, this.#state, STATE_HOST);
   }
+
   /**
    * Hostname without port.
-   *
-   * Forbidden host code points cause setter input to be ignored.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.hostname = 'API.EXAMPLE.COM';
    * ```
    */
-  get hostname() {
-    return this.#state.host;
+  get hostname(): string {
+    return this.#state.host ?? '';
   }
+
   /**
-   * Set hostname without changing the port.
-   *
-   * Forbidden host characters cause the assignment to be ignored.
+   * Set hostname using WHATWG §6.1 `hostname state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com:8443');
    * url.hostname = 'localhost';
    * ```
    */
-  set hostname(value) {
-    const str = _stripURLTabsAndNewlines(String(value));
-    // Per WHATWG: reject if value contains forbidden host code points
-    if (/[\x00\x09\x0a\x0d #/?@\\]/.test(str)) return;
-    const host = _normalizeHostSetterValue(str, this.#state.scheme);
-    if (host === null) return;
-    this.#state.host = host;
+  set hostname(value: string) {
+    if (typeof this.#state.path === 'string') return;
+    _basicURLParse(String(value), null, this.#state, STATE_HOSTNAME);
   }
+
   /**
    * Port string without leading colon.
-   *
-   * Empty values clear the port. Non-numeric or out-of-range values are ignored,
-   * and default ports serialize as the empty string.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.port = '8443';
    * ```
    */
-  get port() {
-    return this.#state.port;
+  get port(): string {
+    return this.#state.port === null ? '' : String(this.#state.port);
   }
+
   /**
-   * Set or clear the port.
-   *
-   * Non-numeric and out-of-range values are ignored. Default ports serialize as
-   * empty for the current scheme.
+   * Set or clear the port using WHATWG §6.1 `port state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
@@ -1657,53 +2351,44 @@ export class URL {
    * url.port; // ""
    * ```
    */
-  set port(value) {
-    value = _stripURLTabsAndNewlines(String(value)).trim();
-    if (!value) {
-      this.#state.port = '';
+  set port(value: string) {
+    if (_cannotHaveUsernamePasswordPort(this.#state)) return;
+    const str = String(value);
+    if (str === '') {
+      this.#state.port = null;
       return;
     }
-    const match = /^\d+/.exec(value);
-    if (match === null) return;
-    const num = parseInt(match[0]!, 10);
-    if (num > 65535) return;
-    const normalized = String(num);
-    this.#state.port = _DEFAULT_PORTS[this.#state.scheme] === normalized ? '' : normalized;
+    _basicURLParse(str, null, this.#state, STATE_PORT);
   }
-  // --- Path ---
+
   /**
    * Percent-encoded path component.
-   *
-   * Setting pathname normalizes dot segments and ensures authority URLs keep a
-   * leading slash.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com/a');
    * url.pathname = '/b c';
    * ```
    */
-  get pathname() {
-    return this.#state.pathname;
+  get pathname(): string {
+    return _serializePath(this.#state);
   }
+
   /**
-   * Set the path component after normalization and percent-encoding.
+   * Set the path component using WHATWG §6.1 `path start state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com/a');
    * url.pathname = '/b/../c';
    * ```
    */
-  set pathname(value) {
-    this.#state.pathname = _percentEncode(
-      _normalizePath(_stripURLTabsAndNewlines(String(value)), !!this.#state.host),
-      _PATH_ENCODE_SET,
-    );
+  set pathname(value: string) {
+    if (typeof this.#state.path === 'string') return;
+    this.#state.path = [];
+    _basicURLParse(String(value), null, this.#state, STATE_PATH_START);
   }
-  // --- Query ---
+
   /**
    * Query string with a leading question mark, or empty string.
-   *
-   * Setting search accepts values with or without "?" and updates searchParams.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
@@ -1711,31 +2396,36 @@ export class URL {
    * url.searchParams.get('a'); // "1"
    * ```
    */
-  get search() {
-    return this.#state.search ? '?' + this.#state.search : '';
+  get search(): string {
+    const q = this.#state.query;
+    return q === null || q === '' ? '' : '?' + q;
   }
+
   /**
-   * Set the query string and refresh searchParams.
-   *
-   * A leading question mark is optional. Unsafe query characters are
-   * percent-encoded and existing valid percent triplets are preserved.
+   * Set the query string using WHATWG §6.1 `query state` override and refresh
+   * `searchParams`.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.search = '?q=hello world';
    * ```
    */
-  set search(value) {
-    value = _stripURLTabsAndNewlines(String(value));
-    if (value.startsWith('?')) value = value.slice(1);
-    // Re-encode the raw query (preserve existing %XX sequences)
-    this.#state.search = _percentEncode(value, _QUERY_ENCODE_SET);
-    this.#params.setQuery(this.#state.search);
+  set search(value: string) {
+    const str = String(value);
+    if (str === '') {
+      this.#state.query = null;
+      if (this.#syncParams !== null) this.#syncParams('');
+      _stripTrailingOpaquePathSpaces(this.#state);
+      return;
+    }
+    const input = str.charCodeAt(0) === 0x3f ? str.slice(1) : str;
+    this.#state.query = '';
+    _basicURLParse(input, null, this.#state, STATE_QUERY);
+    if (this.#syncParams !== null) this.#syncParams(this.#state.query);
   }
+
   /**
-   * Live URLSearchParams view of the query string.
-   *
-   * Mutating this object updates the URL search component.
+   * Live lazily-allocated `URLSearchParams` view of the query string.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
@@ -1743,61 +2433,80 @@ export class URL {
    * url.search; // "?a=1"
    * ```
    */
-  get searchParams() {
+  get searchParams(): URLSearchParams {
+    if (this.#params === null) {
+      let syncFn!: (query: string) => void;
+      _pendingParamsAttach = {
+        onUpdate: (serialized: string) => {
+          this.#state.query = serialized === '' ? null : serialized;
+          if (serialized === '') _stripTrailingOpaquePathSpaces(this.#state);
+        },
+        setSync: (fn: (query: string) => void) => {
+          syncFn = fn;
+        },
+      };
+      const params = new URLSearchParams();
+      this.#params = params;
+      this.#syncParams = syncFn;
+      if (this.#state.query) syncFn(this.#state.query);
+    }
     return this.#params;
   }
-  // --- Fragment ---
+
   /**
    * Fragment with a leading hash, or empty string.
-   *
-   * Setting hash accepts values with or without "#".
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.hash = 'top';
    * ```
    */
-  get hash() {
-    return this.#state.hash ? '#' + this.#state.hash : '';
+  get hash(): string {
+    const f = this.#state.fragment;
+    return f === null || f === '' ? '' : '#' + f;
   }
+
   /**
-   * Set the fragment component.
-   *
-   * A leading hash is optional. Unsafe fragment characters are percent-encoded.
+   * Set the fragment component using WHATWG §6.1 `fragment state` override.
    *
    * ```typescript no_run
    * const url = new URL('https://example.com');
    * url.hash = '#section';
    * ```
    */
-  set hash(value) {
-    value = _stripURLTabsAndNewlines(String(value));
-    if (value.startsWith('#')) value = value.slice(1);
-    this.#state.hash = _percentEncode(value, _FRAGMENT_ENCODE_SET);
+  set hash(value: string) {
+    const str = String(value);
+    if (str === '') {
+      this.#state.fragment = null;
+      _stripTrailingOpaquePathSpaces(this.#state);
+      return;
+    }
+    const input = str.charCodeAt(0) === 0x23 ? str.slice(1) : str;
+    this.#state.fragment = '';
+    _basicURLParse(input, null, this.#state, STATE_FRAGMENT);
   }
-  // --- Static methods ---
+
   /**
    * Return true if the input is a parseable URL.
-   *
-   * This is equivalent to trying new URL(input, base) and catching failures.
    *
    * ```typescript no_run
    * URL.canParse('/a', 'https://example.com'); // true
    * ```
    */
   static canParse(input: string | URL, base?: string | URL): boolean {
-    try {
-      if (base === undefined) new URL(input);
-      else new URL(input, base);
-      return true;
-    } catch (_e) {
-      return false;
+    if (arguments.length < 1) {
+      throw new TypeError('URL.canParse requires at least 1 argument');
     }
+    let baseRecord: URLRecord | null = null;
+    if (base !== undefined) {
+      baseRecord = _basicURLParse(String(base), null);
+      if (baseRecord === null) return false;
+    }
+    return _basicURLParse(String(input), baseRecord) !== null;
   }
+
   /**
    * Parse and return a URL, or null if invalid.
-   *
-   * This avoids throwing for validation-style code paths.
    *
    * ```typescript no_run
    * const url = URL.parse('not a url');
@@ -1805,6 +2514,9 @@ export class URL {
    * ```
    */
   static parse(input: string | URL, base?: string | URL): URL | null {
+    if (arguments.length < 1) {
+      throw new TypeError('URL.parse requires at least 1 argument');
+    }
     try {
       return base === undefined ? new URL(input) : new URL(input, base);
     } catch (_e) {
@@ -1812,4 +2524,41 @@ export class URL {
     }
   }
 }
-makeMembersEnumerable(URL, ['createObjectURL', 'revokeObjectURL']);
+
+patchWebIdlInterface(URL, {
+  tag: 'URL',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'href',
+    'origin',
+    'protocol',
+    'username',
+    'password',
+    'host',
+    'hostname',
+    'port',
+    'pathname',
+    'search',
+    'searchParams',
+    'hash',
+    'toJSON',
+    'toString',
+  ],
+  enumerableStaticMembers: ['canParse', 'parse', 'createObjectURL', 'revokeObjectURL'],
+  memberLengths: {
+    toJSON: 0,
+    toString: 0,
+  },
+});
+Object.defineProperty(URL.canParse, 'length', {
+  value: 1,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(URL.parse, 'length', {
+  value: 1,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});

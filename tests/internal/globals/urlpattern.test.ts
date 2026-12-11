@@ -30,8 +30,11 @@ describe('constructor — string form', () => {
     t.equal(p.hostname, 'example.com');
     t.equal(p.pathname, '/users/:id');
   });
-  it('URLPattern -- string form, pathname only', (t) => {
-    const p = new URLPattern('/posts/:slug');
+  it('URLPattern -- string form, relative pathname requires baseURL', (t) => {
+    t.throws(() => new URLPattern('/posts/:slug'), TypeError);
+    const p = new URLPattern('/posts/:slug', 'https://example.com');
+    t.equal(p.protocol, 'https');
+    t.equal(p.hostname, 'example.com');
     t.equal(p.pathname, '/posts/:slug');
   });
   it('URLPattern -- string form, with search', (t) => {
@@ -124,7 +127,8 @@ describe('advanced patterns', () => {
   it('URLPattern -- optional named param (:id?)', (t) => {
     const p = new URLPattern({ pathname: '/users/:id?' });
     t.equal(p.test('https://example.com/users/42'), true);
-    t.equal(p.test('https://example.com/users/'), true);
+    t.equal(p.test('https://example.com/users'), true);
+    t.equal(p.test('https://example.com/users/'), false);
   });
   it('URLPattern -- custom regex group (\\d+)', (t) => {
     const p = new URLPattern({ pathname: '/users/(\\d+)' });
@@ -295,11 +299,12 @@ describe('repeat modifiers', () => {
     t.ok(result !== null, 'matches multiple slash-separated segments');
     t.equal(result?.pathname.groups.name, 'a/b', 'captures all repeated segments');
   });
-  it(':name* (zero-or-more) matches empty', (t) => {
+  it(':name* (zero-or-more) matches empty pathname', (t) => {
     const p = new URLPattern({ pathname: '/:name*' });
-    const result = p.exec('https://example.com/');
+    const result = p.exec({ pathname: '' });
     t.ok(result !== null, 'matches zero segments');
     t.equal(result?.pathname.groups.name, undefined, 'empty repeat capture is undefined');
+    t.equal(p.test('https://example.com/'), false, 'trailing slash alone does not match');
   });
   it(':name* (zero-or-more) matches one segment', (t) => {
     const p = new URLPattern({ pathname: '/:name*' });
@@ -429,9 +434,10 @@ describe('URLPattern :name+ modifier (multi-segment)', () => {
   });
 });
 describe('URLPattern :name* modifier (zero-or-more segments)', () => {
-  it(':name* matches zero segments (optional)', (t) => {
+  it(':name* matches zero segments (optional prefix)', (t) => {
     const p = new URLPattern({ pathname: '/:path*' });
-    t.equal(p.test('https://x.com/'), true, 'zero segments matches');
+    t.equal(p.test({ pathname: '' }), true, 'zero segments matches empty pathname');
+    t.equal(p.test('https://x.com/'), false, 'bare slash does not match /:path*');
   });
   it(':name* matches one segment', (t) => {
     const p = new URLPattern({ pathname: '/:path*' });
@@ -754,5 +760,113 @@ describe('URLPattern.compareComponent()', () => {
       ),
       1,
     );
+  });
+});
+
+describe('WHATWG URLPattern §§1–3 conformance and WebIDL', () => {
+  it('parses pattern protocols, non-authority schemes, and relative paths with baseURL', (t) => {
+    const p1 = new URLPattern('http{s}?://{*.}?example.com/:product/:endpoint');
+    t.equal(p1.protocol, 'http{s}?');
+    t.equal(p1.hostname, '{*.}?example.com');
+    t.equal(p1.port, '');
+    t.equal(p1.pathname, '/:product/:endpoint');
+    const m1 = p1.exec('https://sub.example.com/foo/bar');
+    t.equal(m1?.hostname.groups['0'], 'sub');
+    t.equal(m1?.pathname.groups.product, 'foo');
+
+    const p2 = new URLPattern(':proto://example.com/items');
+    t.equal(p2.protocol, ':proto');
+    t.equal(p2.exec('https://example.com/items')?.protocol.groups.proto, 'https');
+
+    const pData = new URLPattern('data\\:text/plain,:body');
+    t.equal(pData.protocol, 'data');
+    t.equal(pData.hostname, '');
+    t.equal(pData.port, '');
+    t.equal(pData.pathname, 'text/plain,:body');
+    t.equal(pData.exec('data:text/plain,hello')?.pathname.groups.body, 'hello');
+
+    const pRel = new URLPattern('child/:id', 'https://example.com/base/dir/index.html');
+    t.equal(pRel.pathname, '/base/dir/child/:id');
+    t.equal(pRel.test('https://example.com/base/dir/child/7'), true);
+  });
+
+  it('enforces strict tokenizer/parser validation and preserves modifiers on {...} groups', (t) => {
+    // Trailing backslash at EOF
+    t.throws(() => new URLPattern({ pathname: '/foo\\' }), TypeError);
+    // Non-ASCII inside (...) regexp group
+    t.throws(() => new URLPattern({ pathname: '(café)' }), TypeError);
+    t.throws(() => new URLPattern({ protocol: '(café)' }), TypeError);
+    // Nested capturing group inside (...) rejected; non-capturing (?:...) accepted
+    t.throws(() => new URLPattern({ pathname: '/((a))' }), TypeError);
+    t.equal(new URLPattern({ pathname: '/((?:a|b))' }).test({ pathname: '/a' }), true);
+    // Duplicate :name parameter names rejected
+    t.throws(() => new URLPattern({ pathname: '/:id/:id' }), TypeError);
+    // Unmatched { or } rejected
+    t.throws(() => new URLPattern({ pathname: '/{foo' }), TypeError);
+    t.throws(() => new URLPattern({ pathname: '/foo}' }), TypeError);
+
+    // Preserves modifiers on {...} groups
+    const optGroup = new URLPattern({ pathname: '{/api}?/users' });
+    t.equal(optGroup.pathname, '{/api}?/users');
+    t.equal(optGroup.test('https://example.com/api/users'), true);
+    t.equal(optGroup.test('https://example.com/users'), true);
+    t.equal(optGroup.test('https://example.com/other/users'), false);
+
+    // Separates :name from following unnamed group
+    t.equal(new URLPattern({ pathname: '{:foo}(.*)' }).pathname, '{:foo}(.*)');
+    t.equal(new URLPattern({ pathname: '{:foo}{(.*)bar}' }).pathname, ':foo{*bar}');
+  });
+
+  it('enforces baseURL error propagation, credential non-inheritance, and object+baseURL rejection', (t) => {
+    t.throws(() => new URLPattern('/path', 'not a valid base url'), TypeError);
+    t.throws(() => new URLPattern({ pathname: '/path', baseURL: 'not-valid' }), TypeError);
+    t.throws(() => new URLPattern({ pathname: '/path' }, 'https://example.com'), TypeError);
+
+    const p = new URLPattern('/path', 'https://user:pass@example.com:8443/old?q=1#h');
+    t.equal(p.protocol, 'https');
+    t.equal(p.username, '*', 'username is never inherited from baseURL');
+    t.equal(p.password, '*', 'password is never inherited from baseURL');
+    t.equal(p.hostname, 'example.com');
+    t.equal(p.port, '8443');
+    t.equal(p.pathname, '/path');
+    t.equal(p.search, '*', 'earlier pathname clears inherited search');
+    t.equal(p.hash, '*', 'earlier pathname clears inherited hash');
+
+    // Match input with object + second baseURL argument throws TypeError
+    t.throws(() => p.test({ pathname: '/path' }, 'https://example.com'), TypeError);
+    t.throws(() => p.exec({ pathname: '/path' }, 'https://example.com'), TypeError);
+  });
+
+  it('canonicalizes IPv6 hostnames, protocols, ports, search, and hash with WebIDL descriptors', (t) => {
+    // IPv6 hostnames
+    const v6 = new URLPattern('http://[\\:\\:AB\\::num]:8080/');
+    t.equal(v6.hostname, '[\\:\\:ab\\::num]');
+    t.equal(v6.port, '8080');
+    t.equal(v6.exec('http://[::ab:1]:8080/')?.hostname.groups.num, '1');
+
+    // Protocol & port canonicalization
+    t.equal(new URLPattern({ protocol: 'HTTP:' }).protocol, 'http');
+    t.equal(new URLPattern({ protocol: 'http', port: '80' }).port, '');
+    t.equal(new URLPattern({ protocol: 'http', port: '80 ' }).port, '80');
+    t.throws(() => new URLPattern({ protocol: 'http', port: '100000' }), TypeError);
+    t.throws(() => new URLPattern({ protocol: '123' }), TypeError);
+
+    // Leading ? and # stripped on search/hash
+    const sh = new URLPattern({ search: '?a=1', hash: '#top' });
+    t.equal(sh.search, 'a=1');
+    t.equal(sh.hash, 'top');
+
+    // WebIDL shape & brand checks
+    t.equal(URLPattern.length, 0);
+    t.equal(URLPattern.prototype.test.length, 0);
+    t.equal(URLPattern.prototype.exec.length, 0);
+    const tagDesc = Object.getOwnPropertyDescriptor(URLPattern.prototype, Symbol.toStringTag);
+    t.equal(tagDesc?.value, 'URLPattern');
+    t.equal(tagDesc?.get, undefined);
+    t.equal(tagDesc?.writable, false);
+    t.equal(Object.getOwnPropertyDescriptor(URLPattern.prototype, 'pathname')?.enumerable, true);
+    t.equal(Object.getOwnPropertyDescriptor(URLPattern, 'compareComponent')?.enumerable, true);
+    t.throws(() => URLPattern.prototype.test.call(null), TypeError);
+    t.throws(() => URLPattern.prototype.exec.call(null), TypeError);
   });
 });

@@ -721,21 +721,30 @@ describe('URL protocol setter — special to non-special switching', () => {
     t.equal(u.protocol, 'other:', 'non-special → non-special is allowed');
   });
 });
-describe('URL hostname setter forbidden chars', () => {
-  it('hostname setter ignores values containing #', (t) => {
+describe('URL hostname setter delimiters and forbidden chars', () => {
+  it('hostname setter terminates at # per WHATWG §4.3 hostname state', (t) => {
     const u = new URL('http://example.com/');
     u.hostname = 'other#host';
-    t.equal(u.hostname, 'example.com', 'hostname unchanged when # present');
+    t.equal(u.hostname, 'other', 'hostname stops at # delimiter');
   });
-  it('hostname setter ignores values containing ?', (t) => {
+  it('hostname setter terminates at ? per WHATWG §4.3 hostname state', (t) => {
     const u = new URL('http://example.com/');
     u.hostname = 'other?host';
-    t.equal(u.hostname, 'example.com', 'hostname unchanged when ? present');
+    t.equal(u.hostname, 'other', 'hostname stops at ? delimiter');
   });
-  it('hostname setter ignores values containing /', (t) => {
+  it('hostname setter terminates at / per WHATWG §4.3 hostname state', (t) => {
     const u = new URL('http://example.com/');
     u.hostname = 'other/host';
-    t.equal(u.hostname, 'example.com', 'hostname unchanged when / present');
+    t.equal(u.hostname, 'other', 'hostname stops at / delimiter');
+  });
+  it('hostname setter ignores values with forbidden host code points or colon', (t) => {
+    const u = new URL('http://example.com/');
+    u.hostname = 'other@host';
+    t.equal(u.hostname, 'example.com', 'hostname unchanged when @ present');
+    u.hostname = 'other host';
+    t.equal(u.hostname, 'example.com', 'hostname unchanged when space present');
+    u.hostname = 'other:8080';
+    t.equal(u.hostname, 'example.com', 'hostname unchanged when : present');
   });
   it('hostname setter allows normal hostnames', (t) => {
     const u = new URL('http://example.com/');
@@ -870,8 +879,8 @@ describe('URL release corpus', () => {
     const base = 'https://example.com/a/b/c?old=1#old';
     t.equal(
       new URL('', base).href,
-      'https://example.com/a/b/c?old=1#old',
-      'empty relative preserves base href',
+      'https://example.com/a/b/c?old=1',
+      'empty relative preserves base without fragment per WHATWG §4.3',
     );
     t.equal(
       new URL('./d', base).href,
@@ -964,5 +973,170 @@ describe('URLSearchParams mutation and iteration corpus', () => {
       ],
       'sort keeps duplicate value order',
     );
+  });
+});
+
+describe('WHATWG URL §4.3 parser, §4.5 origin, §6.1 setters, WebIDL & lazy searchParams', () => {
+  it('treats backslash as slash in special schemes and resolves same-scheme relatives', (t) => {
+    const u1 = new URL('http:\\\\example.com\\a\\b\\c');
+    t.equal(u1.href, 'http://example.com/a/b/c');
+    const u2 = new URL('http:foo', 'http://example.com/bar/baz');
+    t.equal(u2.href, 'http://example.com/bar/foo');
+    const u3 = new URL('http:/foo', 'http://example.com/bar/baz');
+    t.equal(u3.href, 'http://example.com/foo');
+    const u4 = new URL('http:foo.com');
+    t.equal(u4.href, 'http://foo.com/');
+  });
+
+  it('disallows empty hosts in special schemes and preserves nullable host/query/fragment', (t) => {
+    t.throws(() => new URL('http:///'), TypeError);
+    t.throws(() => new URL('http://?q'), TypeError);
+    t.throws(() => new URL('http://:80/'), TypeError);
+    t.throws(() => new URL('http://user@/'), TypeError);
+
+    const emptyHost = new URL('foo://');
+    t.equal(emptyHost.href, 'foo://');
+    t.equal(emptyHost.host, '');
+    const nullHost = new URL('foo:');
+    t.equal(nullHost.href, 'foo:');
+    t.equal(nullHost.host, '');
+
+    const emptyQueryHash = new URL('https://example.com/?#');
+    t.equal(emptyQueryHash.href, 'https://example.com/?#');
+    t.equal(emptyQueryHash.search, '');
+    t.equal(emptyQueryHash.hash, '');
+  });
+
+  it('enforces IPv4 trailing-dot, ends-in-a-number validation, and IPv4-embedded IPv6', (t) => {
+    t.equal(new URL('http://127.0.0.1./').hostname, '127.0.0.1');
+    t.equal(new URL('http://0x/').hostname, '0.0.0.0');
+    t.equal(new URL('http://127.0.0.1../').hostname, '127.0.0.1..');
+    t.throws(() => new URL('http://127.0.0.1..1/'), TypeError);
+    t.throws(() => new URL('http://1.2.3.4.5/'), TypeError);
+    t.throws(() => new URL('http://foo.256/'), TypeError);
+    t.throws(() => new URL('http://08/'), TypeError);
+
+    const embedded = new URL('http://[::ffff:192.0.2.128]:8080/');
+    t.equal(embedded.hostname, '[::ffff:c000:280]');
+    t.equal(embedded.host, '[::ffff:c000:280]:8080');
+    t.throws(() => new URL('http://[::ffff:192.0.02.128]/'), TypeError);
+  });
+
+  it('implements file: host, Windows drive letters, %2e dot segments, and /. prefix serialization', (t) => {
+    t.equal(new URL('file://C|/foo/bar').href, 'file:///C:/foo/bar');
+    t.equal(new URL('file:///C:/a/b/../../..').href, 'file:///C:/');
+    t.equal(new URL('/d', 'file:///C:/a/b').href, 'file:///C:/d');
+    t.equal(new URL('file://localhost/etc/hosts').href, 'file:///etc/hosts');
+
+    t.equal(new URL('http://example.com/a/%2e/b/%2e%2e/c').pathname, '/a/c');
+    t.equal(new URL('http://example.com/a/.%2E/b/%2E./c').pathname, '/c');
+
+    const nonSpecialPrefix = new URL('web+demo:/.//not-a-host/');
+    t.equal(nonSpecialPrefix.href, 'web+demo:/.//not-a-host/');
+    t.equal(nonSpecialPrefix.pathname, '//not-a-host/');
+  });
+
+  it('uses distinct query vs special-query and fragment percent-encode sets', (t) => {
+    t.equal(new URL("https://example.com/?a='b'#c'd").href, "https://example.com/?a=%27b%27#c'd");
+    t.equal(new URL("non-special://host/?a='b'#c'd").href, "non-special://host/?a='b'#c'd");
+    t.equal(new URL('https://example.com/a^b').pathname, '/a%5Eb');
+  });
+
+  it('computes blob: origin only for inner http and https URLs (WHATWG §4.5)', (t) => {
+    t.equal(new URL('blob:https://example.com:8443/uuid').origin, 'https://example.com:8443');
+    t.equal(new URL('blob:http://example.com:80/uuid').origin, 'http://example.com');
+    t.equal(new URL('blob:ftp://example.com/uuid').origin, 'null');
+    t.equal(new URL('blob:ws://example.com/uuid').origin, 'null');
+    t.equal(new URL('blob:wss://example.com/uuid').origin, 'null');
+    t.equal(new URL('blob:file:///etc/hosts').origin, 'null');
+    t.equal(new URL('blob:blob:https://example.com/uuid').origin, 'null');
+    t.equal(new URL('blob:not-a-url').origin, 'null');
+  });
+
+  it('routes URL setters through WHATWG §6.1 state override semantics', (t) => {
+    // protocol setter: file transitions, trailing garbage after ':'
+    const u1 = new URL('http://user@example.com/');
+    u1.protocol = 'file';
+    t.equal(u1.protocol, 'http:', 'cannot switch to file: when credentials exist');
+
+    const u2 = new URL('http://example.com:8080/');
+    u2.protocol = 'file';
+    t.equal(u2.protocol, 'http:', 'cannot switch to file: when port exists');
+
+    const u3 = new URL('file:///etc/hosts');
+    u3.protocol = 'http';
+    t.equal(u3.protocol, 'file:', 'cannot switch away from file: with empty host');
+
+    const u4 = new URL('http://example.com/');
+    u4.protocol = 'https:ignored';
+    t.equal(u4.protocol, 'https:', 'protocol stops at first colon');
+
+    // username/password/port no-op when cannotHaveUsernamePasswordPort
+    const fileUrl = new URL('file:///etc/hosts');
+    fileUrl.username = 'alice';
+    fileUrl.password = 'secret';
+    fileUrl.port = '8080';
+    t.equal(fileUrl.username, '');
+    t.equal(fileUrl.password, '');
+    t.equal(fileUrl.port, '');
+
+    // opaque path setters no-op for host, hostname, pathname
+    const opaque = new URL('mailto:user@example.com');
+    opaque.host = 'evil.test:8080';
+    opaque.hostname = 'evil.test';
+    opaque.pathname = '/hijack';
+    t.equal(opaque.href, 'mailto:user@example.com');
+
+    // host setter validates IPv6 & port, ignores invalid values
+    const h = new URL('http://example.com:8080/');
+    h.host = '[::1]:9000';
+    t.equal(h.host, '[::1]:9000');
+    h.host = '[invalid]:9000';
+    t.equal(h.host, '[::1]:9000');
+    h.host = 'example.org:99999';
+    t.equal(h.host, 'example.org:9000', 'host updates hostname before invalid port fails');
+    h.host = '';
+    t.equal(h.host, 'example.org:9000', 'empty host ignored for special scheme');
+
+    // port setter does not trim spaces
+    const p = new URL('http://example.com:8080/');
+    p.port = ' 9000';
+    t.equal(p.port, '8080', 'leading space is not trimmed by port setter');
+  });
+
+  it('conforms to WebIDL descriptors and lazy searchParams synchronization', (t) => {
+    t.equal(URL.length, 1);
+    t.equal(URL.canParse.length, 1);
+    t.equal(URL.parse.length, 1);
+    t.equal(URLSearchParams.length, 0);
+    t.equal(URLSearchParams.prototype[Symbol.iterator], URLSearchParams.prototype.entries);
+    t.equal('setQuery' in URLSearchParams.prototype, false, 'no leaked setQuery method');
+
+    const urlTag = Object.getOwnPropertyDescriptor(URL.prototype, Symbol.toStringTag);
+    t.equal(urlTag?.value, 'URL');
+    t.equal(urlTag?.get, undefined);
+    t.equal(urlTag?.writable, false);
+    t.equal(urlTag?.enumerable, false);
+    t.equal(urlTag?.configurable, true);
+
+    const uspTag = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, Symbol.toStringTag);
+    t.equal(uspTag?.value, 'URLSearchParams');
+    t.equal(uspTag?.get, undefined);
+    t.equal(uspTag?.writable, false);
+
+    t.equal(Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.enumerable, true);
+    t.equal(Object.getOwnPropertyDescriptor(URL, 'canParse')?.enumerable, true);
+    t.equal(Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'append')?.enumerable, true);
+
+    // Lazy searchParams stays synced across search/href edits before and after access
+    const u = new URL('https://example.com/?a=1');
+    u.search = '?b=2&c=3';
+    const sp = u.searchParams;
+    t.equal(u.searchParams, sp, 'SameObject identity');
+    t.equal(sp.get('a'), null);
+    t.equal(sp.get('b'), '2');
+    sp.delete('b');
+    sp.delete('c');
+    t.equal(u.href, 'https://example.com/', 'clearing last param clears query');
   });
 });
